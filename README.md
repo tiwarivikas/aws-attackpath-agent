@@ -12,7 +12,7 @@ The output is one self-contained HTML report in your S3 bucket, plus an email wh
 >    ```bash
 >    git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
 >    ```
-> 3. **Answer the questions:** confirm the account, your email, how often to scan (once, daily, weekly, monthly), where Bedrock may process the data (Global, or In-Region only), and whether to get prompt updates from GitHub.
+> 3. **Answer the questions:** confirm the account, your email, how often to scan (once, daily, weekly, monthly), where Bedrock may process the data (Global, or In-Region only), which AI model to use, and whether to get prompt updates from GitHub.
 > 4. **Confirm the email.** AWS sends "AWS Notification - Subscription Confirmation" to your address. Click **Confirm subscription**, or no report email will arrive. Check spam too. The script waits for this click and tells you when it is done.
 > 5. **Close CloudShell.** The first scan has already started. It takes 1 to 4 hours and stops by itself.
 > 6. **Open the report** from the link in the email (sign in to the AWS console first). Each later scan also shows what changed, and `dashboard.html` shows the trend.
@@ -42,7 +42,7 @@ The script asks for:
 | Time zone and hour | Asia/Kolkata, 02:00 |
 | Pull the latest prompt from GitHub before each scan? | no (links to the prompt to review) |
 | Where Bedrock may process data | Global (newest model), or In-Region only |
-| Bedrock model | picked for you: newest Opus available for that choice, then Sonnet |
+| Bedrock model | pick from a list for that choice; newest Opus is first and recommended |
 | Regions | `auto` = enabled Regions that have resources |
 | Network | default VPC public subnets |
 
@@ -59,7 +59,7 @@ Setup asks where Amazon Bedrock may process the scan data. The data is findings 
 | Global (default) | `global.*` | `global.anthropic.claude-opus-5-5` |
 | In-Region only | the geography's profile, for example `in.*` for India | `in.anthropic.claude-opus-5` |
 
-Setup lists the active inference profiles for that choice, ranks them (newest Opus first, then newest Sonnet), and makes one tiny test call to each until one answers. That call also turns the model on: Bedrock enables models on first use, and Claude Opus 4.7 and later need no use-case form. The person running setup needs `bedrock:InvokeModel` and, the first time, `aws-marketplace:Subscribe`. Set `MODEL_ID=...` to pick a model yourself, and run `./deploy.sh` → Reconfigure to change the choice later.
+Setup then lists the active Claude Opus and Sonnet profiles for that choice, newest Opus first (recommended), with the price of each, and the customer picks one. Setup makes one tiny test call to the picked model; if it does not answer, it asks for another. That call also turns the model on: Bedrock enables models on first use, and Claude Opus 4.7 and later need no use-case form. The person running setup needs `bedrock:InvokeModel` and, the first time, `aws-marketplace:Subscribe`. Set `MODEL_ID=...` to pick a model yourself, and run `./deploy.sh` → Reconfigure to change the choice later.
 
 ## Scan several accounts in an AWS Organization
 

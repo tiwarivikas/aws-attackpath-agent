@@ -122,6 +122,7 @@ case "$STATUS" in
     TIMEZONE=${TIMEZONE:-$(stack_param ScheduleTimezone)}
     PREV_PROMPT_SOURCE=$(stack_param PromptSource)
     INFERENCE_SCOPE=${INFERENCE_SCOPE:-$(stack_param InferenceScope)}
+    PREV_MODEL_ID=$(stack_param ModelId)
     BEDROCK_REGION=${BEDROCK_REGION:-$(stack_param BedrockRegion)}
     SCAN_REGIONS=${SCAN_REGIONS:-$(stack_param ScanRegions)}
     VPC_ID=${VPC_ID:-$(stack_param VpcId)}
@@ -287,22 +288,48 @@ for r in sorted(rows, reverse=True):
   fi
   [ "${#CANDIDATES[@]}" -gt 0 ] || die "no Claude Opus or Sonnet inference profile for '$INFERENCE_SCOPE' in ${BEDROCK_REGION:-$REGION}. Try the other inference location, or set MODEL_ID."
 
-  # Bedrock turns a model on by itself on first use (Opus 4.7 and later need no form),
-  # so this one tiny call is the only "enable" step. It also proves this account can use it.
-  MODEL_ID=""
+  # Let the customer pick from the ranked list. The first entry is the recommended one.
+  CANDIDATES=("${CANDIDATES[@]:0:8}")
+  LABELS=()
   for c in "${CANDIDATES[@]}"; do
-    printf '  Trying %s ... ' "$c"
-    if aws bedrock-runtime converse --region "${BEDROCK_REGION:-$REGION}" --model-id "$c" \
+    LABELS+=("$(python3 -c '
+import sys
+from agent.cost import bedrock_prices
+mid, first = sys.argv[1], sys.argv[2] == "1"
+(pi, po, _, _), _ = bedrock_prices(mid)
+fam = "Opus - deepest analysis" if "opus" in mid else "Sonnet - faster, lower cost"
+price = f"${pi:g} in / ${po:g} out per 1M tokens" if pi else "price unknown"
+print(f"{mid}   [{fam}; {price}]" + ("   <- recommended" if first else ""))
+' "$c" "$([ "$c" = "${CANDIDATES[0]}" ] && echo 1 || echo 0)")")
+  done
+  DEF_IX=1
+  if [ -n "${PREV_MODEL_ID:-}" ]; then
+    for i in "${!CANDIDATES[@]}"; do [ "${CANDIDATES[$i]}" = "$PREV_MODEL_ID" ] && DEF_IX=$((i + 1)); done
+  fi
+
+  # Bedrock turns a model on by itself on first use (Opus 4.7 and later need no form),
+  # so one tiny call is the only "enable" step. It also proves this account can use it.
+  MODEL_ID=""
+  while [ -z "$MODEL_ID" ]; do
+    if [ "${#CANDIDATES[@]}" -gt 1 ]; then
+      choose MODEL_PICK "Which model should the agent use?" "$DEF_IX" "${LABELS[@]}"
+      PICKED=${MODEL_PICK%% *}
+    else
+      PICKED=${CANDIDATES[0]}
+    fi
+    printf '  Testing %s ... ' "$PICKED"
+    if aws bedrock-runtime converse --region "${BEDROCK_REGION:-$REGION}" --model-id "$PICKED" \
         --messages '[{"role":"user","content":[{"text":"Reply with OK"}]}]' \
         --inference-config '{"maxTokens":5}' >/dev/null 2>"${TMPDIR:-/tmp}/bedrock.err"; then
-      echo "${G}ok${N}"; MODEL_ID=$c; break
+      echo "${G}ok${N}"; MODEL_ID=$PICKED
+    else
+      echo "${RD}not available${N}: $(head -c 200 "${TMPDIR:-/tmp}/bedrock.err" | tr '\n' ' ')"
+      [ "${#CANDIDATES[@]}" -gt 1 ] && [ "${NONINTERACTIVE:-0}" != 1 ] || \
+        die "the model did not answer. The person running setup needs bedrock:InvokeModel and, once, aws-marketplace:Subscribe; the account needs a valid payment method."
+      warn "pick another model"
+      MODEL_PICK=""
     fi
-    echo "${Y}not available${N} ($(head -c 160 "${TMPDIR:-/tmp}/bedrock.err" | tr '\n' ' '))"
   done
-  [ -n "$MODEL_ID" ] || die "no model worked. The person running setup needs bedrock:InvokeModel and aws-marketplace:Subscribe once, and the account needs a valid payment method."
-  if [ "$MODEL_ID" != "${CANDIDATES[0]}" ]; then
-    warn "using $MODEL_ID because ${CANDIDATES[0]} did not answer"
-  fi
   if [ "$INFERENCE_SCOPE" = regional ]; then
     BEST_GLOBAL=$(aws bedrock list-inference-profiles --region "${BEDROCK_REGION:-$REGION}" \
       --query "inferenceProfileSummaries[?starts_with(inferenceProfileId,'global.anthropic.claude-opus')].inferenceProfileId" \
