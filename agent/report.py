@@ -2,6 +2,8 @@
 import html
 from collections import defaultdict
 
+from agent import diagram, score
+
 OUTLINE = {
     1: "Header", 2: "Executive summary", 3: "Critical attack paths", 4: "Key findings",
     5: "Broad permissions", 6: "Internet-facing endpoints", 7: "Data stores and external access",
@@ -103,7 +105,7 @@ def _prowler_status(results: list[dict]) -> str:
 
 
 def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
-          prowler_results: list[dict], native: list[dict], coverage: list[dict], prompt_meta: dict, status: str) -> str:
+          prowler_results: list[dict], native: list[dict], coverage: list[dict], prompt_meta: dict, status: str, paths: list[dict] | None = None) -> str:
     e = html.escape
     s = summary or {}
     cards = "".join(f"<div class='card'><span class='sev {k}'>{k}</span><b>{s.get(k, '–')}</b></div>"
@@ -116,6 +118,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
     head = f"""
 <p><span class="conf">CONFIDENTIAL</span> &nbsp; read-only scan</p>
 <h1>AWS attack path assessment: {e(facts.get('account_id', ''))} {('(' + e(facts['alias']) + ')') if facts.get('alias') else ''}</h1>
+{score.render(score.compute(summary, paths or []))}
 <table class="meta">
 <tr><td>Date</td><td>{e(facts.get('date', ''))}</td></tr>
 <tr><td>Identity used</td><td><code>{e(facts.get('identity_arn', ''))}</code></td></tr>
@@ -140,6 +143,8 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
         inner = sec["html"] if sec else "<p><i>Not completed in this run.</i></p>"
         if n == 11:
             inner += _prowler_status(prowler_results)
+        if n == 3:
+            inner = diagram.render(paths or []) + inner
         body.append(f"<h2>{n}. {e(sec['title'] if sec else title)}</h2>{inner}")
     csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
     return (f"<!doctype html><html><head><meta charset='utf-8'>"

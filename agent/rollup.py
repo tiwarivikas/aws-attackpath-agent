@@ -102,16 +102,33 @@ def narrative(digest: dict) -> str:
         return ""
 
 
+def _org_score(accounts: dict) -> str:
+    """Organization score = the average of account scores, shown with the weakest account."""
+    from agent import score
+    vals = [(a["summary"].get("security_readiness"), aid) for aid, a in accounts.items()
+            if isinstance(a.get("summary", {}).get("security_readiness"), int)]
+    if not vals:
+        return ""
+    avg = round(sum(v for v, _ in vals) / len(vals))
+    worst = min(vals)
+    grade = next(g for g in score.GRADES if avg >= g[0])
+    return (f"<div style='border:2px solid {grade[3]};border-radius:10px;padding:12px 18px;margin:12px 0'>"
+            f"<div style='font-size:13px;color:#5f6b7a;text-transform:uppercase'>Security Readiness Score (average of {len(vals)} accounts)</div>"
+            f"<div style='font-size:30px;font-weight:700;color:{grade[3]}'>{avg} / 100 · {grade[1]} {grade[2]}</div>"
+            f"<p>Weakest account: <code>{html.escape(worst[1])}</code> at {worst[0]}. An attacker needs only one weak account.</p></div>")
+
+
 def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region) -> str:
     e = html.escape
     tot = {k: sum((a.get("summary") or {}).get(k) or 0 for a in accounts.values())
            for k in ("critical", "high", "medium", "low", "critical_paths")}
     threats = [a for a in accounts.values() if (a.get("summary") or {}).get("compromise_signs")]
     rows = ""
-    for aid, a in sorted(accounts.items(), key=lambda kv: (-(kv[1].get("summary") or {}).get("critical_paths", 0) or 0)):
+    for aid, a in sorted(accounts.items(), key=lambda kv: (kv[1].get("summary") or {}).get("security_readiness", 101)):
         s = a.get("summary") or {}
         link = (f"https://s3.console.aws.amazon.com/s3/buckets/{bucket}?prefix=reports/{aid}/{run_id}/&region={region}")
         rows += (f"<tr><td><code>{e(aid)}</code></td><td>{e(a.get('name', ''))}</td><td>{e(s.get('status', 'NO REPORT'))}</td>"
+                 f"<td><b>{s.get('security_readiness', '')}</b> {e(s.get('grade', ''))}</td>"
                  + "".join(f"<td>{s.get(k, '')}</td>" for k in ("critical_paths", "critical", "high", "medium", "low"))
                  + f"<td>{(str(s['readiness_score']) + '/15') if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else ''}</td>"
                  + f"<td>{'YES' if s.get('compromise_signs') else ''}</td><td>{e(s.get('headline', ''))}</td>"
@@ -133,6 +150,7 @@ def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region
 <title>CONFIDENTIAL - Organization attack path summary {e(run_id)}</title><style>{CSS}</style></head><body><main>
 <p><span class="conf">CONFIDENTIAL</span> &nbsp; read-only scan</p>
 <h1>Organization attack path summary</h1>
+{_org_score(accounts)}
 <table class="meta"><tr><td>Run</td><td>{e(run_id)}</td></tr>
 <tr><td>Organization</td><td>{e((controls.get('organization') or {}).get('Id', ''))}</td></tr>
 <tr><td>Accounts scanned</td><td>{len(accounts)} (skipped {len(skipped)})</td></tr></table>
@@ -140,7 +158,7 @@ def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region
 <div class='card'>Critical paths<b>{tot['critical_paths']}</b></div><div class='card'>Cross-account paths<b>{len(paths)}</b></div></div>
 {"<p class='sev critical'>Signs of an existing compromise in " + str(len(threats)) + " account(s). Read those reports first.</p>" if threats else ""}
 <h2>Summary</h2>{story or "<p><i>No narrative in this run.</i></p>"}
-<h2>Accounts</h2><table><tr><th>Account</th><th>Name</th><th>Status</th><th>Critical paths</th><th>Critical</th><th>High</th>
+<h2>Accounts</h2><table><tr><th>Account</th><th>Name</th><th>Status</th><th>Readiness score</th><th>Critical paths</th><th>Critical</th><th>High</th>
 <th>Medium</th><th>Low</th><th>Readiness</th><th>Compromise</th><th>Headline</th><th></th></tr>{rows}</table>
 <h2>Cross-account attack paths</h2>
 <p>Roles that another account can assume. Risk is higher when the role is privileged and the trusted account is outside the Organization,

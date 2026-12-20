@@ -130,6 +130,13 @@ Each run writes to `s3://<bucket>/reports/<account>/<run-id>/`:
 | `prowler/<service>/*` | Raw Prowler CSV and OCSF JSON |
 | `learnings.md` | The agent's suggestions for improving the prompt |
 
+## The report
+
+![Sample report: Security Readiness Score and attack path map](docs/sample-report.png)
+
+- **Security Readiness Score (0-100, grade A-F)** at the top: how ready the account is for a future attack. It is computed in code, so the same results always give the same score, and the breakdown is shown: readiness checklist (40), attack paths (35, minus 12 per critical and 4 per high path), findings (15), no active threats (10). The Organization report shows the average and the weakest account.
+- **Attack path map** in section 3: every public way in, from the internet through entry point, foothold, identity and what it can reach, to how data could leave. Lines are colored by severity. Resources shared by several paths are drawn once and listed as **choke points**: fixing one cuts every path through it.
+
 ## What the report adds for incident response
 
 - **Fix first:** the three gaps attackers use most in AWS, each with a count and the worst example: long-lived access keys, public EC2 instances, and IMDSv1.

@@ -29,6 +29,7 @@ class State:
     coverage: list = []
     trail: list = []
     trail_coverage: list = []
+    paths: list = []
     session: boto3.Session
     home_region: str = "us-east-1"
     deadline: float = 0.0
@@ -279,6 +280,42 @@ def write_section(number: int, title: str, html: str) -> str:
     return _out({"written": number, "sections": sorted(S.sections)})
 
 
+LAYERS = ("internet", "entry", "compute", "identity", "target", "egress")
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+
+
+@tool
+def add_attack_path(path_id: int, severity: str, title: str, hops: list[dict]) -> str:
+    """Record one public path for the attack path map in section 3. Call once per path;
+    the same path_id overwrites. Record EVERY internet-facing entry point, including safe
+    ones (severity "info"), so the map shows all ways in.
+
+    Args:
+        path_id: number used in the report, starting at 1. Match the row numbers in section 3.
+        severity: critical, high, medium, low or info.
+        title: one line, for example "Public ALB without WAF to admin role".
+        hops: ordered list, left to right. Each hop is {"layer": ..., "id": ..., "label": ..., "kind": ...}.
+            layer: internet, entry, compute, identity, target or egress.
+            id: stable ID (ARN or resource ID) so paths that share a resource share one box.
+            label: short display name. kind: resource type, for example "ALB", "EC2 (IMDSv1)",
+            "IAM role (admin)", "RDS", "NAT gateway", "Cross-account role".
+            Start with {"layer": "internet", "id": "internet", "label": "Internet"}. Use egress for
+            ways data can leave: NAT or internet gateway with open outbound rules, public S3,
+            snapshot or AMI sharing, cross-account roles, unrestricted VPC endpoints.
+    """
+    sev = severity.lower()
+    if sev not in SEVERITIES:
+        return _out({"error": f"severity must be one of {SEVERITIES}"})
+    clean = []
+    for h in hops[:12]:
+        if not isinstance(h, dict) or h.get("layer") not in LAYERS:
+            return _out({"error": f"each hop needs a layer from {LAYERS}: {h}"})
+        clean.append({k: guard.redact(str(h.get(k, "")))[:200] for k in ("layer", "id", "label", "kind")})
+    S.paths = [p for p in S.paths if p["id"] != path_id]
+    S.paths.append({"id": path_id, "severity": sev, "title": guard.redact(title)[:200], "hops": clean})
+    return _out({"paths": len(S.paths)})
+
+
 @tool
 def set_summary(critical: int, high: int, medium: int, low: int,
                 critical_paths: int, compromise_signs: bool, headline: str,
@@ -317,5 +354,6 @@ def record_learning(text: str) -> str:
 
 
 ALL = [time_left, findings_summary, query_findings, security_findings, consolidated_resources, cloudtrail_traces,
+       add_attack_path,
        iam_simulation_results, aws_read,
        save_evidence, write_section, set_summary, record_learning]

@@ -64,6 +64,7 @@ Prowler, Security Hub, Inspector, Access Analyzer and GuardDuty often flag the s
 
 - Write plain HTML fragments: `h3`, `p`, `table`, `ul`, `details`, `code`, `pre`. No scripts, no styles, no external links to CSS, fonts or images.
 - You can use these CSS classes: `sev critical`, `sev high`, `sev medium`, `sev low` on a `span` for severity badges.
+- **Attack path map:** call `add_attack_path` once for every internet-facing entry point you found, including safe ones (severity `info`), so the map shows every way in. Give each path its hops from the internet to what it can reach and how data could leave (the `egress` layer). Use the same resource IDs across paths, so shared resources become one box: those are the choke points the report lists. Number the paths the same as the rows in section 3. The map is drawn above your section 3 text.
 - Section 3 must have one table row per entry point: entry point → foothold → credential → reach → impact, with severity, controls in place and controls missing.
 - Section 4 findings need: title, severity, why it matters (attack stage), evidence (ARN, Region, exact setting), fix (CLI or policy JSON), effort, change risk, phase.
 - Never put secret values in the report. Name where a secret lives, not what it is. Redaction also runs on output, but do not rely on it.

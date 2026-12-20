@@ -16,7 +16,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from agent import guard, inventory, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
+from agent import guard, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -112,10 +112,13 @@ def upload_and_notify() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
         page = report.build(R.facts, tools.S.sections, tools.S.summary, tools.S.findings,
-                            R.prowler_results, tools.S.native, tools.S.coverage, R.prompt_meta, R.status + (f": {R.error}" if R.error else ""))
+                            R.prowler_results, tools.S.native, tools.S.coverage, R.prompt_meta,
+                            R.status + (f": {R.error}" if R.error else ""), tools.S.paths)
+        (run_dir / "attack_paths.json").write_text(json.dumps(tools.S.paths, indent=1))
         (run_dir / "report.html").write_text(guard.redact(page))
+        sc = score.compute(tools.S.summary, tools.S.paths)
         (run_dir / "summary.json").write_text(json.dumps(
-            {**tools.S.summary, "status": R.status, "error": R.error, "facts": R.facts,
+            {**tools.S.summary, "security_readiness": sc["score"], "grade": sc["grade"], "score_parts": sc["parts"], "status": R.status, "error": R.error, "facts": R.facts,
              "prompt": R.prompt_meta, "minutes": round((time.time() - R.started) / 60)}, indent=2, default=str))
         if tools.S.learnings:
             (run_dir / "learnings.md").write_text(
@@ -130,12 +133,14 @@ def upload_and_notify() -> None:
         log.exception("upload failed")
         R.error = (R.error + f"; upload failed: {e}").strip("; ")
     s = tools.S.summary
+    sc = score.compute(s, tools.S.paths)
     console = f"https://s3.console.aws.amazon.com/s3/buckets/{BUCKET}?prefix={prefix}&region={REGION}"
     lines = [
         f"Status: {R.status}" + (f" ({R.error})" if R.error else ""),
         f"Account: {acct} {R.facts.get('alias', '')}",
         f"Run: {R.run_id}  ({round((time.time() - R.started) / 60)} min)",
         "",
+        f"Security Readiness Score: {sc['score']}/100 ({sc['grade']}, {sc['label']})",
         f"Critical: {s.get('critical', '-')}  High: {s.get('high', '-')}  Medium: {s.get('medium', '-')}  "
         f"Low: {s.get('low', '-')}  Critical attack paths: {s.get('critical_paths', '-')}",
         f"Incident readiness: {str(s['readiness_score']) + '/15' if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else '-'}",
@@ -148,7 +153,8 @@ def upload_and_notify() -> None:
     ]
     if tools.S.learnings:
         lines.append(f"Prompt improvement suggestions: {len(tools.S.learnings)} (learnings.md)")
-    subject = f"[AttackPath] {R.status}: {s.get('critical_paths', '?')} critical paths - {acct}"[:100]
+    subject = (f"[AttackPath] {acct}: readiness {sc['score']}/100 ({sc['grade']}), "
+               f"{s.get('critical_paths', '?')} critical paths")[:100]
     try:
         if TOPIC and NOTIFY:
             boto3.client("sns", region_name=REGION).publish(TopicArn=TOPIC, Subject=subject, Message="\n".join(lines))
