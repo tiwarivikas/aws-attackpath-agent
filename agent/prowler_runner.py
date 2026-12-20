@@ -1,0 +1,99 @@
+"""Run Prowler one service at a time, a few in parallel, each with a timeout.
+
+A single all-Region Prowler run can stall for an hour and write nothing, so the
+assessment prompt asks for this pattern: keep finished services, retry failed
+ones once with a longer timeout, and report what never finished.
+"""
+import json
+import logging
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+log = logging.getLogger("prowler")
+
+FALLBACK_SERVICES = [
+    "accessanalyzer", "account", "acm", "apigateway", "apigatewayv2", "appsync", "athena",
+    "autoscaling", "awslambda", "backup", "cloudformation", "cloudfront", "cloudtrail",
+    "cloudwatch", "codebuild", "cognito", "config", "dms", "documentdb", "dynamodb", "ec2",
+    "ecr", "ecs", "efs", "eks", "elasticache", "elasticbeanstalk", "elb", "elbv2", "emr",
+    "eventbridge", "glue", "guardduty", "iam", "inspector2", "kms", "lightsail", "macie",
+    "opensearch", "organizations", "rds", "redshift", "route53", "s3", "sagemaker",
+    "secretsmanager", "securityhub", "ses", "shield", "sns", "sqs", "ssm", "stepfunctions",
+    "transfer", "vpc", "waf", "wafv2",
+]
+
+
+def list_services() -> list[str]:
+    try:
+        out = subprocess.run(["prowler", "aws", "--list-services", "--no-banner"],
+                             capture_output=True, text=True, timeout=120).stdout
+        svcs = re.findall(r"^\s*-\s*([a-z0-9][a-z0-9_\-]*)\s*$", out, re.M)
+        if len(svcs) > 10:
+            return sorted(set(svcs))
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not list prowler services: %s", e)
+    return FALLBACK_SERVICES
+
+
+def _run_one(svc: str, regions: list[str], out_root: Path, timeout_s: int) -> dict:
+    out_dir = out_root / svc
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ["prowler", "aws", "--service", svc, "-M", "csv", "json-ocsf",
+           "-o", str(out_dir), "-F", svc, "--no-banner", "--ignore-exit-code-3"]
+    if regions:
+        cmd += ["-f", *regions]
+    with open(out_dir / "prowler.log", "w") as logf:
+        try:
+            rc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, timeout=timeout_s).returncode
+        except subprocess.TimeoutExpired:
+            return {"service": svc, "status": "timeout", "timeout_s": timeout_s}
+    files = list(out_dir.rglob("*.ocsf.json"))
+    if rc != 0 or not files:
+        return {"service": svc, "status": "failed", "rc": rc}
+    return {"service": svc, "status": "ok"}
+
+
+def run_all(regions: list[str], out_root: Path, parallel: int = 4,
+            timeout_s: int = 600, retry_timeout_s: int = 1500) -> list[dict]:
+    services = list_services()
+    log.info("prowler: %d services, %d in parallel, regions=%s", len(services), parallel, regions or "all")
+    with ThreadPoolExecutor(parallel) as pool:
+        results = list(pool.map(lambda s: _run_one(s, regions, out_root, timeout_s), services))
+    failed = [r["service"] for r in results if r["status"] != "ok"]
+    if failed:
+        log.info("prowler: retrying %d services once: %s", len(failed), failed)
+        with ThreadPoolExecutor(parallel) as pool:
+            retried = {r["service"]: r for r in pool.map(
+                lambda s: _run_one(s, regions, out_root, retry_timeout_s), failed)}
+        results = [retried.get(r["service"], r) for r in results]
+        for r in results:
+            if r["service"] in retried:
+                r["retried"] = True
+    return results
+
+
+def load_findings(out_root: Path) -> list[dict]:
+    """Flatten OCSF findings into small rows."""
+    rows = []
+    for f in out_root.rglob("*.ocsf.json"):
+        svc_dir = f.relative_to(out_root).parts[0]
+        try:
+            data = json.loads(f.read_text() or "[]")
+        except json.JSONDecodeError:
+            continue
+        for x in data:
+            res = (x.get("resources") or [{}])[0]
+            rows.append({
+                "status": x.get("status_code"),
+                "severity": (x.get("severity") or "").lower(),
+                "check_id": (x.get("metadata") or {}).get("event_code"),
+                "title": (x.get("finding_info") or {}).get("title"),
+                "service": (res.get("group") or {}).get("name") or svc_dir,
+                "region": res.get("region") or (x.get("cloud") or {}).get("region"),
+                "resource": res.get("uid") or res.get("name"),
+                "detail": (x.get("status_detail") or "")[:400],
+                "remediation": ((x.get("remediation") or {}).get("desc") or "")[:300],
+            })
+    return rows

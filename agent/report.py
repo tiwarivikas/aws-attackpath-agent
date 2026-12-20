@@ -1,0 +1,106 @@
+"""Assemble one self-contained HTML report (inline CSS, no scripts, printable)."""
+import html
+from collections import defaultdict
+
+OUTLINE = {
+    1: "Header", 2: "Executive summary", 3: "Critical attack paths", 4: "Key findings",
+    5: "Broad permissions", 6: "Internet-facing endpoints", 7: "Data stores and external access",
+    8: "Detection and logging coverage", 9: "Full baseline results", 10: "Remediation plan",
+    11: "Method and limits",
+}
+
+CSS = """
+body{font:14px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1b1f24;margin:0;background:#f6f7f9}
+main{max-width:1180px;margin:0 auto;padding:24px 32px;background:#fff}
+h1{font-size:24px;margin:0 0 4px} h2{font-size:19px;border-bottom:2px solid #232f3e;padding-bottom:4px;margin-top:36px}
+h3{font-size:16px;margin-top:22px}
+.conf{background:#b00020;color:#fff;font-weight:700;padding:4px 10px;display:inline-block;border-radius:3px;letter-spacing:.08em}
+.meta td{padding:2px 14px 2px 0;border:0}
+table{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}
+th,td{border:1px solid #d5d9de;padding:5px 7px;text-align:left;vertical-align:top}
+th{background:#eef1f4}
+code{background:#f1f3f5;padding:1px 4px;border-radius:3px;font-size:12px;word-break:break-all}
+pre{background:#f1f3f5;padding:8px;overflow:auto;font-size:12px}
+.sev{font-weight:700;padding:1px 6px;border-radius:3px;color:#fff}
+.critical{background:#7d0016}.high{background:#c4370c}.medium{background:#b88200}.low{background:#4a6a8a}
+.informational{background:#888}
+.cards{display:flex;gap:12px;flex-wrap:wrap}.card{border:1px solid #d5d9de;border-radius:6px;padding:10px 16px;min-width:110px}
+.card b{display:block;font-size:24px}
+details{margin:4px 0}summary{cursor:pointer}
+@media print{body{background:#fff}main{padding:0}details{display:block}}
+"""
+
+
+def _baseline(findings: list[dict]) -> str:
+    fails = [f for f in findings if f["status"] == "FAIL"]
+    if not fails:
+        return "<p>No Prowler results were collected. See section 11.</p>"
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
+    groups = defaultdict(list)
+    for f in fails:
+        groups[(f["severity"], f["check_id"], f["title"])].append(f)
+    out = [f"<p>{len(fails)} failed checks across {len(groups)} Prowler checks. "
+           "Scanner results; Critical and High items in section 4 were confirmed with direct API calls.</p>"]
+    for (sev, cid, title), rows in sorted(groups.items(), key=lambda kv: (order.get(kv[0][0], 9), -len(kv[1]))):
+        items = "".join(
+            f"<tr><td>{html.escape(r['region'] or '')}</td><td><code>{html.escape(r['resource'] or '')}</code></td>"
+            f"<td>{html.escape(r['detail'])}</td></tr>" for r in rows[:300])
+        more = f"<p>...and {len(rows) - 300} more</p>" if len(rows) > 300 else ""
+        out.append(
+            f"<details><summary><span class='sev {html.escape(sev)}'>{html.escape(sev)}</span> "
+            f"<code>{html.escape(cid or '')}</code> {html.escape(title or '')} ({len(rows)})</summary>"
+            f"<table><tr><th>Region</th><th>Resource</th><th>Detail</th></tr>{items}</table>{more}</details>")
+    return "".join(out)
+
+
+def _prowler_status(results: list[dict]) -> str:
+    bad = [r for r in results if r["status"] != "ok"]
+    ok = len(results) - len(bad)
+    rows = "".join(f"<tr><td>{html.escape(r['service'])}</td><td>{r['status']}</td></tr>" for r in bad)
+    table = f"<table><tr><th>Prowler service</th><th>Status</th></tr>{rows}</table>" if bad else ""
+    return f"<h3>Scanner run</h3><p>Prowler: {ok} of {len(results)} services finished.</p>{table}"
+
+
+def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
+          prowler_results: list[dict], prompt_meta: dict, status: str) -> str:
+    e = html.escape
+    s = summary or {}
+    cards = "".join(f"<div class='card'><span class='sev {k}'>{k}</span><b>{s.get(k, '–')}</b></div>"
+                    for k in ("critical", "high", "medium", "low"))
+    prompt_line = e(prompt_meta.get("source", ""))
+    if prompt_meta.get("url"):
+        prompt_line += f" <a href='{e(prompt_meta['url'])}'>{e(prompt_meta.get('sha', '')[:12])}</a>"
+    else:
+        prompt_line += f" {e(prompt_meta.get('sha', '')[:12])}"
+    head = f"""
+<p><span class="conf">CONFIDENTIAL</span> &nbsp; read-only scan</p>
+<h1>AWS attack path assessment: {e(facts.get('account_id', ''))} {('(' + e(facts['alias']) + ')') if facts.get('alias') else ''}</h1>
+<table class="meta">
+<tr><td>Date</td><td>{e(facts.get('date', ''))}</td></tr>
+<tr><td>Identity used</td><td><code>{e(facts.get('identity_arn', ''))}</code></td></tr>
+<tr><td>Regions scanned</td><td>{e(', '.join(facts.get('regions', [])))}</td></tr>
+<tr><td>Model</td><td>{e(facts.get('model', ''))}</td></tr>
+<tr><td>Prompt version</td><td>{prompt_line}</td></tr>
+<tr><td>Run status</td><td>{e(status)}</td></tr>
+</table>
+<div class="cards">{cards}<div class='card'>Critical paths<b>{s.get('critical_paths', '–')}</b></div></div>
+<p><b>{e(s.get('headline', ''))}</b></p>
+{"<p class='sev critical'>Signs of an existing compromise were found. See section 2.</p>" if s.get('compromise_signs') else ""}
+"""
+    body = [head]
+    for n, title in OUTLINE.items():
+        if n == 1:
+            continue
+        if n == 9:
+            body.append(f"<h2>9. {title}</h2>{_baseline(findings)}")
+            continue
+        sec = sections.get(n)
+        inner = sec["html"] if sec else "<p><i>Not completed in this run.</i></p>"
+        if n == 11:
+            inner += _prowler_status(prowler_results)
+        body.append(f"<h2>{n}. {e(sec['title'] if sec else title)}</h2>{inner}")
+    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    return (f"<!doctype html><html><head><meta charset='utf-8'>"
+            f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\"><title>CONFIDENTIAL – AWS attack path "
+            f"assessment {e(facts.get('account_id', ''))}</title><style>{CSS}</style></head>"
+            f"<body><main>{''.join(body)}</main></body></html>")

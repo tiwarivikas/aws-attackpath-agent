@@ -1,0 +1,204 @@
+"""Entry point of the scanner container. Runs once, uploads the report, exits.
+
+When this process exits, the Fargate task stops, so nothing keeps running or billing.
+"""
+import datetime as dt
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+
+from agent import guard, inventory, prompt_loader, prowler_runner, report, tools
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
+for noisy in ("botocore", "urllib3", "strands"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+log = logging.getLogger("main")
+
+ENV = os.environ.get
+BUCKET = ENV("REPORT_BUCKET", "")
+TOPIC = ENV("TOPIC_ARN", "")
+MODEL_ID = ENV("MODEL_ID", "")
+REGION = ENV("AWS_REGION") or ENV("AWS_DEFAULT_REGION") or "us-east-1"
+BEDROCK_REGION = ENV("BEDROCK_REGION", REGION)
+SCAN_REGIONS = ENV("SCAN_REGIONS", "auto")
+MAX_MIN = int(ENV("MAX_RUNTIME_MINUTES", "240"))
+THINKING = int(ENV("THINKING_BUDGET", "16000"))
+MAX_TOKENS = int(ENV("MAX_TOKENS", "32000"))
+STACK = ENV("STACK_NAME", "attackpath-agent")
+WORK = Path(ENV("WORK_DIR", "/work"))
+
+
+class Run:
+    started = time.time()
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    facts: dict = {}
+    prowler_results: list = []
+    prompt_meta: dict = {}
+    status = "FAILED"
+    error = ""
+    finished = threading.Event()
+
+
+R = Run()
+
+
+def build_agent(system_prompt: str):
+    from strands import Agent
+    from strands.models import BedrockModel
+    try:
+        from strands.agent.conversation_manager import SummarizingConversationManager as CM
+        cm = CM()
+    except Exception:  # noqa: BLE001
+        from strands.agent.conversation_manager import SlidingWindowConversationManager as CM
+        cm = CM(window_size=60)
+    extra = {"thinking": {"type": "enabled", "budget_tokens": THINKING}} if THINKING > 0 else None
+    model = BedrockModel(
+        model_id=MODEL_ID, region_name=BEDROCK_REGION, max_tokens=max(MAX_TOKENS, THINKING + 8000),
+        additional_request_fields=extra,
+        boto_client_config=Config(read_timeout=900, connect_timeout=30,
+                                  retries={"max_attempts": 12, "mode": "adaptive"}),
+    )
+    return Agent(model=model, system_prompt=system_prompt, tools=tools.ALL,
+                 conversation_manager=cm, callback_handler=None)
+
+
+def task_message() -> str:
+    f = R.facts
+    fails = sum(1 for x in tools.S.findings if x["status"] == "FAIL")
+    bad = [r["service"] for r in R.prowler_results if r["status"] != "ok"]
+    return f"""Run the assessment now. You are running unattended: nobody will answer questions.
+Use the defaults from the prompt wherever it says "ask me".
+
+Target (already confirmed by the customer at setup): account {f['account_id']} {f.get('alias') or ''}
+Identity used: {f['identity_arn']} (SecurityAudit + ViewOnlyAccess, explicit deny on secret reads)
+Regions with resources: {', '.join(f['regions'])}. Home Region: {REGION}.
+Prowler is done: {len(R.prowler_results)} services, {fails} failed checks. Services that did not finish: {bad or 'none'}.
+IAM simulation is done for {len(tools.S.iam_sim)} principals.
+Time budget: {round((tools.S.deadline - time.time()) / 60)} minutes. Call time_left() now and then.
+
+Start with findings_summary() and iam_simulation_results(group="admin_privesc").
+Write report sections as soon as you have content, and call set_summary() before you finish."""
+
+
+def upload_and_notify() -> None:
+    if R.finished.is_set():
+        return
+    R.finished.set()
+    s3 = boto3.client("s3", region_name=REGION)
+    acct = R.facts.get("account_id", "unknown")
+    prefix = f"reports/{acct}/{R.run_id}/"
+    run_dir = WORK / R.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        page = report.build(R.facts, tools.S.sections, tools.S.summary, tools.S.findings,
+                            R.prowler_results, R.prompt_meta, R.status + (f": {R.error}" if R.error else ""))
+        (run_dir / "report.html").write_text(guard.redact(page))
+        (run_dir / "summary.json").write_text(json.dumps(
+            {**tools.S.summary, "status": R.status, "error": R.error, "facts": R.facts,
+             "prompt": R.prompt_meta, "minutes": round((time.time() - R.started) / 60)}, indent=2, default=str))
+        if tools.S.learnings:
+            (run_dir / "learnings.md").write_text(
+                "# Suggested prompt improvements\n\nReview, then open a PR on prompts/ if useful.\n\n"
+                + "\n".join(f"- {x}" for x in tools.S.learnings) + "\n")
+        for p in run_dir.rglob("*"):
+            if p.is_file() and p.suffix in {".html", ".json", ".csv", ".md", ".log"}:
+                body = guard.redact(p.read_text(errors="replace"))
+                s3.put_object(Bucket=BUCKET, Key=prefix + str(p.relative_to(run_dir)), Body=body.encode(),
+                              ServerSideEncryption="aws:kms")
+    except Exception as e:  # noqa: BLE001
+        log.exception("upload failed")
+        R.error = (R.error + f"; upload failed: {e}").strip("; ")
+    s = tools.S.summary
+    console = f"https://s3.console.aws.amazon.com/s3/buckets/{BUCKET}?prefix={prefix}&region={REGION}"
+    lines = [
+        f"Status: {R.status}" + (f" ({R.error})" if R.error else ""),
+        f"Account: {acct} {R.facts.get('alias', '')}",
+        f"Run: {R.run_id}  ({round((time.time() - R.started) / 60)} min)",
+        "",
+        f"Critical: {s.get('critical', '-')}  High: {s.get('high', '-')}  Medium: {s.get('medium', '-')}  "
+        f"Low: {s.get('low', '-')}  Critical attack paths: {s.get('critical_paths', '-')}",
+        f"Signs of existing compromise: {'YES - read section 2 first' if s.get('compromise_signs') else 'none found'}",
+        s.get("headline", ""),
+        "",
+        f"Report: s3://{BUCKET}/{prefix}report.html",
+        f"Open in console (sign in first): {console}",
+        f"Prompt used: {R.prompt_meta.get('source')} {R.prompt_meta.get('url') or R.prompt_meta.get('sha', '')}",
+    ]
+    if tools.S.learnings:
+        lines.append(f"Prompt improvement suggestions: {len(tools.S.learnings)} (learnings.md)")
+    subject = f"[AttackPath] {R.status}: {s.get('critical_paths', '?')} critical paths - {acct}"[:100]
+    try:
+        if TOPIC:
+            boto3.client("sns", region_name=REGION).publish(TopicArn=TOPIC, Subject=subject, Message="\n".join(lines))
+    except Exception:  # noqa: BLE001
+        log.exception("sns publish failed")
+    log.info("REPORT s3://%s/%sreport.html", BUCKET, prefix)
+
+
+def watchdog() -> None:
+    """Hard stop: upload whatever exists and exit, so a stuck run cannot bill forever."""
+    time.sleep(max(60, tools.S.deadline - time.time() + 10 * 60))
+    if not R.finished.is_set():
+        log.error("hard stop reached")
+        R.status, R.error = "PARTIAL", "hard time limit reached"
+        upload_and_notify()
+        os._exit(2)
+
+
+def main() -> int:
+    tools.S.work = WORK / R.run_id
+    tools.S.work.mkdir(parents=True, exist_ok=True)
+    tools.S.deadline = R.started + MAX_MIN * 60
+    tools.S.home_region = REGION
+    sess = boto3.Session(region_name=REGION)
+    tools.S.session = sess
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        R.facts = inventory.account_facts(sess)
+        R.facts.update({"date": dt.date.today().isoformat(), "model": MODEL_ID})
+        log.info("account %s identity %s", R.facts["account_id"], R.facts["identity_arn"])
+        R.facts["regions"] = (inventory.regions_with_resources(sess, REGION) if SCAN_REGIONS == "auto"
+                              else [r.strip() for r in SCAN_REGIONS.split(",") if r.strip()])
+        system_prompt, R.prompt_meta = prompt_loader.load(
+            ENV("PROMPT_SOURCE", "bundled"), ENV("PROMPT_REPO", ""), ENV("PROMPT_REF", "main"))
+
+        # Prowler and IAM simulation run side by side, before the agent starts.
+        prowler_budget = int(MAX_MIN * 60 * 0.45)
+        with ThreadPoolExecutor(2) as pool:
+            sim = pool.submit(inventory.iam_simulation, sess, STACK)
+            pr = pool.submit(prowler_runner.run_all, R.facts["regions"], tools.S.work / "prowler",
+                             4, min(600, prowler_budget), min(1500, prowler_budget))
+            try:
+                R.prowler_results = pr.result(timeout=prowler_budget * 2 + 120)
+            except Exception as e:  # noqa: BLE001
+                log.exception("prowler phase failed")
+                R.error = f"prowler: {e}"
+            tools.S.iam_sim = sim.result()
+        (tools.S.work / "iam_simulation.json").write_text(json.dumps(tools.S.iam_sim, indent=1, default=str))
+        tools.S.findings = prowler_runner.load_findings(tools.S.work / "prowler")
+        log.info("prowler findings=%d principals simulated=%d", len(tools.S.findings), len(tools.S.iam_sim))
+
+        agent = build_agent(system_prompt)
+        result = agent(task_message())
+        if not tools.S.sections:
+            tools.S.sections[2] = {"title": "Executive summary",
+                                   "html": "<pre>" + guard.redact(str(result))[:50000] + "</pre>"}
+        R.status = "COMPLETED"
+    except Exception as e:  # noqa: BLE001
+        log.exception("run failed")
+        R.status = "PARTIAL" if tools.S.sections else "FAILED"
+        R.error = (R.error + f"; {type(e).__name__}: {e}").strip("; ")[:500]
+    upload_and_notify()
+    return 0 if R.status == "COMPLETED" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

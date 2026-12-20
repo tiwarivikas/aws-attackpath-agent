@@ -1,0 +1,453 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AWS Attack Path Agent. A read-only Strands agent on Bedrock that runs Prowler,
+  correlates findings into attack paths, and writes a report to S3. Runs as a
+  one-shot ECS Fargate task (once or on a schedule) and stops when done.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Email that gets the report-ready message. Confirm the SNS email once.
+  Schedule:
+    Type: String
+    AllowedValues: [none, daily, weekly, monthly]
+    Default: none
+  ScheduleHour:
+    Type: Number
+    MinValue: 0
+    MaxValue: 23
+    Default: 2
+  ScheduleTimezone:
+    Type: String
+    Default: Asia/Kolkata
+  ModelId:
+    Type: String
+    Description: Bedrock model or inference profile ID.
+  BedrockRegion:
+    Type: String
+    Default: ""
+    Description: Region for Bedrock calls. Empty means the stack Region.
+  ThinkingBudget:
+    Type: Number
+    Default: 16000
+  MaxRuntimeMinutes:
+    Type: Number
+    Default: 240
+    MinValue: 30
+    MaxValue: 720
+  ScanRegions:
+    Type: String
+    Default: auto
+    Description: '"auto" (Regions that contain resources) or a comma-separated list.'
+  PromptSource:
+    Type: String
+    AllowedValues: [bundled, github]
+    Default: bundled
+  PromptRepo:
+    Type: String
+    Default: none
+    Description: GitHub owner/repo to read prompts/ from when PromptSource is github.
+  PromptRef:
+    Type: String
+    Default: main
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets with a route to the internet (public, or private with NAT).
+  AssignPublicIp:
+    Type: String
+    AllowedValues: [ENABLED, DISABLED]
+    Default: ENABLED
+  ReportRetentionDays:
+    Type: Number
+    Default: 90
+  TaskCpu:
+    Type: String
+    Default: "2048"
+  TaskMemory:
+    Type: String
+    Default: "8192"
+
+Conditions:
+  HasSchedule: !Not [!Equals [!Ref Schedule, none]]
+  IsDaily: !Equals [!Ref Schedule, daily]
+  IsWeekly: !Equals [!Ref Schedule, weekly]
+  BedrockInStackRegion: !Equals [!Ref BedrockRegion, ""]
+
+Resources:
+  # ---------- storage ----------
+  ReportBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: aws:kms }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-reports
+            Status: Enabled
+            Prefix: reports/
+            ExpirationInDays: !Ref ReportRetentionDays
+          - Id: expire-build-source
+            Status: Enabled
+            Prefix: build/
+            ExpirationInDays: 30
+      Tags: [{ Key: app, Value: attackpath-agent }]
+
+  ReportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReportBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ReportBucket.Arn, !Sub "${ReportBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      EmptyOnDelete: true
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EncryptionConfiguration: { EncryptionType: AES256 }
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"keep 5","selection":{"tagStatus":"any",
+          "countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${AWS::StackName}/scanner
+      RetentionInDays: 30
+
+  # ---------- notification ----------
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: AttackPath report
+      KmsMasterKeyId: alias/aws/sns
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref Topic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---------- image build (in this account, from the code the customer cloned) ----------
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub ${ReportBucket.Arn}/build/*
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt Repository.Arn
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Description: Builds the attack path scanner image from the customer's clone.
+      ServiceRole: !GetAtt BuildRole.Arn
+      Source:
+        Type: S3
+        Location: !Sub ${ReportBucket}/build/source.zip
+        BuildSpec: buildspec.yml
+      Artifacts: { Type: NO_ARTIFACTS }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: REPO_URI, Value: !GetAtt Repository.RepositoryUri }
+      TimeoutInMinutes: 30
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED }
+
+  # ---------- runtime ----------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterSettings: [{ Name: containerInsights, Value: disabled }]
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Attack path scanner - outbound HTTPS only, no inbound
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: AWS APIs and GitHub }
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # The identity the scanner uses. Read-only, with secret reads denied outright.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/SecurityAudit
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess
+      Policies:
+        - PolicyName: prowler-additions-readonly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Resource: "*"
+                Action:
+                  - account:Get*
+                  - appstream:Describe*
+                  - appstream:List*
+                  - backup:List*
+                  - backup:Get*
+                  - bedrock:List*
+                  - bedrock:Get*
+                  - cloudtrail:GetInsightSelectors
+                  - codeartifact:List*
+                  - codebuild:BatchGet*
+                  - codebuild:ListReportGroups
+                  - cognito-idp:GetUserPoolMfaConfig
+                  - dlm:Get*
+                  - drs:Describe*
+                  - ds:Get*
+                  - ds:Describe*
+                  - ds:List*
+                  - dynamodb:GetResourcePolicy
+                  - ec2:GetEbsEncryptionByDefault
+                  - ec2:GetSnapshotBlockPublicAccessState
+                  - ec2:GetInstanceMetadataDefaults
+                  - ecr:Describe*
+                  - ecr:GetRegistryScanningConfiguration
+                  - elasticfilesystem:DescribeBackupPolicy
+                  - glue:GetSecurityConfiguration*
+                  - glue:SearchTables
+                  - lambda:GetFunction  # Prowler's secrets-in-code check; the agent's guard blocks it
+                  - lambda:GetFunctionConfiguration
+                  - lambda:GetFunctionUrlConfig
+                  - lambda:GetPolicy
+                  - lightsail:GetRelationalDatabases
+                  - macie2:GetMacieSession
+                  - macie2:GetAutomatedDiscoveryConfiguration
+                  - s3:GetAccountPublicAccessBlock
+                  - shield:DescribeProtection
+                  - shield:GetSubscriptionState
+                  - securityhub:GetFindings
+                  - servicecatalog:Describe*
+                  - servicecatalog:List*
+                  - ssm:GetDocument
+                  - ssm-incidents:List*
+                  - states:ListTagsForResource
+                  - support:Describe*
+                  - tag:GetTagKeys
+                  - wellarchitected:List*
+                  - iam:GenerateCredentialReport
+                  - iam:GenerateServiceLastAccessedDetails
+                  - iam:SimulatePrincipalPolicy
+        - PolicyName: deny-secret-reads
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Deny
+                Resource: "*"
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:BatchGetSecretValue
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameterHistory
+                  - kms:Decrypt
+                  - ec2:GetPasswordData
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - codecommit:GetFile
+                  - codecommit:GetBlob
+                  - rds-db:connect
+                  - redshift:GetClusterCredentials
+                  - sts:GetFederationToken
+              - Sid: NoDataReadsOutsideOwnBucket
+                Effect: Deny
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                NotResource: !Sub ${ReportBucket.Arn}/*
+        - PolicyName: run
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
+                  - !Sub arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*
+                  - !Sub arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:application-inference-profile/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ReportBucket.Arn}/reports/*
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref Topic
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-scanner
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      EphemeralStorage: { SizeInGiB: 30 }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: scanner
+          Image: !Sub ${Repository.RepositoryUri}:latest
+          Essential: true
+          ReadonlyRootFilesystem: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: scan
+          Environment:
+            - { Name: REPORT_BUCKET, Value: !Ref ReportBucket }
+            - { Name: TOPIC_ARN, Value: !Ref Topic }
+            - { Name: MODEL_ID, Value: !Ref ModelId }
+            - { Name: BEDROCK_REGION, Value: !If [BedrockInStackRegion, !Ref AWS::Region, !Ref BedrockRegion] }
+            - { Name: THINKING_BUDGET, Value: !Ref ThinkingBudget }
+            - { Name: MAX_RUNTIME_MINUTES, Value: !Ref MaxRuntimeMinutes }
+            - { Name: SCAN_REGIONS, Value: !Ref ScanRegions }
+            - { Name: PROMPT_SOURCE, Value: !Ref PromptSource }
+            - { Name: PROMPT_REPO, Value: !Ref PromptRepo }
+            - { Name: PROMPT_REF, Value: !Ref PromptRef }
+            - { Name: STACK_NAME, Value: !Ref AWS::StackName }
+
+  # ---------- schedule ----------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: HasSchedule
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: run-scan
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-scanner:*
+                Condition:
+                  ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn }
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt TaskRole.Arn, !GetAtt ExecutionRole.Arn]
+
+  ScanSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasSchedule
+    Properties:
+      Description: !Sub Attack path scan (${Schedule})
+      ScheduleExpression: !If
+        - IsDaily
+        - !Sub cron(0 ${ScheduleHour} * * ? *)
+        - !If [IsWeekly, !Sub "cron(0 ${ScheduleHour} ? * SUN *)", !Sub "cron(0 ${ScheduleHour} 1 * ? *)"]
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: ENABLED
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+        EcsParameters:
+          TaskDefinitionArn: !Ref TaskDefinition
+          LaunchType: FARGATE
+          TaskCount: 1
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              Subnets: !Ref SubnetIds
+              SecurityGroups: [!Ref SecurityGroup]
+              AssignPublicIp: !Ref AssignPublicIp
+
+Outputs:
+  ReportBucket: { Value: !Ref ReportBucket }
+  ReportsConsoleUrl:
+    Value: !Sub https://s3.console.aws.amazon.com/s3/buckets/${ReportBucket}?prefix=reports/&region=${AWS::Region}
+  ClusterName: { Value: !Ref Cluster }
+  TaskDefinitionArn: { Value: !Ref TaskDefinition }
+  SecurityGroupId: { Value: !Ref SecurityGroup }
+  BuildProject: { Value: !Ref BuildProject }
+  RepositoryUri: { Value: !GetAtt Repository.RepositoryUri }
+  TopicArn: { Value: !Ref Topic }
+  LogGroup: { Value: !Ref LogGroup }
+  ScheduleSummary:
+    Value: !If [HasSchedule, !Sub "${Schedule} at ${ScheduleHour}:00 ${ScheduleTimezone}", "none (run on demand)"]

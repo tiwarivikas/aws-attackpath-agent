@@ -1,0 +1,219 @@
+"""Tools the agent may call.
+
+There is no shell and no network tool on purpose. Account data (tags, names,
+policies) can contain text written by an attacker. Without a shell or an HTTP
+tool, such text cannot make the agent change anything or send data out.
+AWS access is read-only twice over: the task role, and guard.is_allowed().
+"""
+import json
+import time
+from collections import Counter
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+from strands import tool
+
+from agent import guard
+
+CFG = Config(retries={"max_attempts": 10, "mode": "adaptive"}, read_timeout=120)
+MAX_OUT = 15000
+
+
+class State:
+    work: Path
+    findings: list = []
+    iam_sim: list = []
+    session: boto3.Session
+    home_region: str = "us-east-1"
+    deadline: float = 0.0
+    sections: dict = {}
+    summary: dict = {}
+    learnings: list = []
+    calls: int = 0
+
+
+S = State()
+
+
+def _out(obj) -> str:
+    S.calls += 1
+    text = obj if isinstance(obj, str) else json.dumps(obj, default=str)
+    text = guard.redact(text)
+    if len(text) > MAX_OUT:
+        text = text[:MAX_OUT] + f"\n...[truncated {len(text) - MAX_OUT} chars; narrow the query]"
+    left = (S.deadline - time.time()) / 60
+    if left < 15:
+        text = f"[TIME NEARLY UP: {left:.0f} min left. Finish writing report sections now.]\n" + text
+    return text
+
+
+@tool
+def time_left() -> str:
+    """Minutes left before the hard stop."""
+    return _out({"minutes_left": round((S.deadline - time.time()) / 60), "tool_calls": S.calls})
+
+
+@tool
+def findings_summary() -> str:
+    """Counts of FAILED Prowler findings by severity, service and check."""
+    fails = [f for f in S.findings if f["status"] == "FAIL"]
+    by_check = Counter((f["severity"], f["check_id"], f["title"]) for f in fails)
+    return _out({
+        "failed_total": len(fails),
+        "by_severity": Counter(f["severity"] for f in fails),
+        "by_service": Counter(f["service"] for f in fails).most_common(40),
+        "top_checks": [{"severity": s, "check_id": c, "title": t, "count": n}
+                       for (s, c, t), n in by_check.most_common(80)],
+    })
+
+
+@tool
+def query_findings(severity: str = "", service: str = "", check_id: str = "",
+                   resource_contains: str = "", status: str = "FAIL",
+                   offset: int = 0, limit: int = 40) -> str:
+    """Filter Prowler findings. All filters are optional and case-insensitive.
+
+    Args:
+        severity: critical, high, medium, low or informational.
+        service: Prowler service name, for example iam, ec2, s3.
+        check_id: exact Prowler check id.
+        resource_contains: substring of the resource ARN or name.
+        status: FAIL (default), PASS or MANUAL. Empty for all.
+        offset: start row for paging.
+        limit: rows to return, at most 100.
+    """
+    rows = [f for f in S.findings
+            if (not status or f["status"] == status.upper())
+            and (not severity or f["severity"] == severity.lower())
+            and (not service or (f["service"] or "").lower() == service.lower())
+            and (not check_id or f["check_id"] == check_id)
+            and (not resource_contains or resource_contains.lower() in (f["resource"] or "").lower())]
+    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+
+
+@tool
+def iam_simulation_results(group: str = "", principal_contains: str = "",
+                           include_expected: bool = False, offset: int = 0, limit: int = 40) -> str:
+    """Results of iam:SimulatePrincipalPolicy for every role and user (Resource "*").
+
+    Groups: admin_privesc, passrole_compute, passrole_escalation, lateral, data,
+    defense_evasion, destruction. Rows also list actions granted by identity policy
+    but blocked by an SCP or permissions boundary in simulation.
+
+    Args:
+        group: only principals allowed at least one action in this group.
+        principal_contains: substring of the principal ARN.
+        include_expected: include service-linked, SSO-reserved, CDK and scanner roles.
+        offset: start row for paging.
+        limit: rows to return, at most 100.
+    """
+    rows = [r for r in S.iam_sim
+            if (include_expected or not r.get("expected"))
+            and (not group or group in (r.get("allowed") or {}))
+            and (not principal_contains or principal_contains.lower() in r["arn"].lower())
+            and (r.get("allowed") or r.get("granted_but_blocked_by_scp_or_boundary") or r.get("error"))]
+    rows.sort(key=lambda r: -sum(len(v) for v in (r.get("allowed") or {}).values()))
+    return _out({"total": len(rows), "rows": rows[offset:offset + min(limit, 100)]})
+
+
+@tool
+def aws_read(service: str, operation: str, params: dict | None = None,
+             region: str = "", paginate: bool = False) -> str:
+    """Call one read-only AWS API with boto3 and return the JSON response.
+
+    Only Get/List/Describe/Simulate/Lookup/Search/BatchGet style operations are
+    allowed. Calls that return secret values or data contents are blocked.
+
+    Args:
+        service: boto3 client name, for example "ec2", "iam", "wafv2", "s3control".
+        operation: boto3 method name in snake_case, for example "describe_instances".
+        params: keyword arguments for the call.
+        region: AWS Region. Defaults to the home Region.
+        paginate: follow all pages (only for operations that support a paginator).
+    """
+    ok, op = guard.is_allowed(service, operation)
+    if not ok:
+        return _out({"error": op})
+    client = S.session.client(service, region_name=region or S.home_region, config=CFG)
+    params = params or {}
+    try:
+        if paginate and client.can_paginate(op):
+            pages = client.get_paginator(op).paginate(**params).build_full_result()
+            pages.pop("ResponseMetadata", None)
+            return _out(pages)
+        resp = getattr(client, op)(**params)
+        resp.pop("ResponseMetadata", None)
+        return _out(resp)
+    except Exception as e:  # noqa: BLE001
+        return _out({"error": f"{type(e).__name__}: {str(e)[:500]}"})
+
+
+@tool
+def save_evidence(name: str, data: dict) -> str:
+    """Save JSON evidence for a finding. It is uploaded with the report.
+
+    Args:
+        name: short file name without extension, for example "alb-web-no-waf".
+        data: the evidence.
+    """
+    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in name)[:80]
+    p = S.work / "evidence" / f"{safe}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(guard.redact(json.dumps(data, indent=2, default=str)))
+    return _out({"saved": str(p.name)})
+
+
+@tool
+def write_section(number: int, title: str, html: str) -> str:
+    """Write or overwrite one numbered report section as an HTML fragment.
+
+    Use plain HTML: h3, p, table, ul, details, code. No scripts, no external links
+    to CSS, fonts or images. Write sections early and update them as you learn more.
+    Section 1 (header) and 9 (full baseline) are generated for you; skip them.
+
+    Args:
+        number: section number from the report outline (2-8, 10, 11).
+        title: section title.
+        html: section body.
+    """
+    S.sections[number] = {"title": title, "html": guard.safe_html(guard.redact(html))}
+    return _out({"written": number, "sections": sorted(S.sections)})
+
+
+@tool
+def set_summary(critical: int, high: int, medium: int, low: int,
+                critical_paths: int, compromise_signs: bool, headline: str) -> str:
+    """Set the counts and one-line headline used in the email and report header.
+
+    Args:
+        critical: count of Critical findings.
+        high: count of High findings.
+        medium: count of Medium findings.
+        low: count of Low findings.
+        critical_paths: count of Critical attack paths.
+        compromise_signs: true if there are signs of an existing compromise.
+        headline: one plain sentence on overall exposure.
+    """
+    S.summary = {"critical": critical, "high": high, "medium": medium, "low": low,
+                 "critical_paths": critical_paths, "compromise_signs": compromise_signs,
+                 "headline": guard.redact(headline)[:300]}
+    return _out({"ok": True})
+
+
+@tool
+def record_learning(text: str) -> str:
+    """Suggest an improvement to the assessment prompt for maintainers to review.
+
+    Use it for checks that were missing, noisy, wrong, or too slow in this account.
+    Do not include account IDs, resource names or any sensitive detail.
+
+    Args:
+        text: the suggestion, one or two sentences.
+    """
+    S.learnings.append(guard.redact(text)[:1000])
+    return _out({"recorded": len(S.learnings)})
+
+
+ALL = [time_left, findings_summary, query_findings, iam_simulation_results, aws_read,
+       save_evidence, write_section, set_summary, record_learning]
