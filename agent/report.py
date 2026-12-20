@@ -53,6 +53,47 @@ def _baseline(findings: list[dict]) -> str:
     return "".join(out)
 
 
+def _services(native: list[dict], coverage: list[dict]) -> str:
+    e = html.escape
+    srcs = ["guardduty", "securityhub", "inspector", "accessanalyzer"]
+    sevs = ["critical", "high", "medium", "low", "informational"]
+    counts = defaultdict(int)
+    for f in native:
+        counts[(f["source"], f["severity"])] += 1
+    head = "".join(f"<th>{s}</th>" for s in sevs)
+    rows = "".join(f"<tr><td>{src}</td>" + "".join(f"<td>{counts[(src, s)] or ''}</td>" for s in sevs)
+                   + f"<td>{sum(counts[(src, s)] for s in sevs)}</td></tr>" for src in srcs)
+    out = [f"<h3>AWS security services: active findings</h3><table><tr><th>Source</th>{head}<th>Total</th></tr>{rows}</table>"]
+    regions = sorted({c["region"] for c in coverage})
+    if regions:
+        cell = {(c["source"], c["region"]): c for c in coverage}
+        hdr = "".join(f"<th>{e(r)}</th>" for r in regions)
+        body = ""
+        for src in srcs:
+            tds = ""
+            for r in regions:
+                c = cell.get((src, r))
+                if not c:
+                    tds += "<td></td>"
+                elif c["status"] == "ok":
+                    tds += f"<td>{c['findings']}</td>"
+                else:
+                    tds += f"<td title='{e(c['status'])}'>off / error</td>"
+            body += f"<tr><td>{src}</td>{tds}</tr>"
+        out.append(f"<details><summary>Collection by Region</summary><table><tr><th>Source</th>{hdr}</tr>{body}</table></details>")
+    by_type = defaultdict(list)
+    for f in native:
+        by_type[(f["severity"], f["source"], f.get("type") or "", f.get("title") or "")].append(f)
+    order = {s: i for i, s in enumerate(sevs)}
+    for (sev, src, typ, title), items in sorted(by_type.items(), key=lambda kv: (order.get(kv[0][0], 9), -len(kv[1])))[:400]:
+        lis = "".join(f"<tr><td>{e(i.get('region') or '')}</td><td><code>{e(str(i.get('resource') or ''))}</code></td>"
+                      f"<td>{e(str(i.get('last_seen') or ''))}</td><td>{e(i.get('detail') or '')}</td></tr>" for i in items[:200])
+        out.append(f"<details><summary><span class='sev {e(sev)}'>{e(sev)}</span> {e(src)} <code>{e(typ)}</code> "
+                   f"{e(title[:140])} ({len(items)})</summary><table><tr><th>Region</th><th>Resource</th>"
+                   f"<th>Last seen</th><th>Detail</th></tr>{lis}</table></details>")
+    return "".join(out)
+
+
 def _prowler_status(results: list[dict]) -> str:
     bad = [r for r in results if r["status"] != "ok"]
     ok = len(results) - len(bad)
@@ -62,7 +103,7 @@ def _prowler_status(results: list[dict]) -> str:
 
 
 def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
-          prowler_results: list[dict], prompt_meta: dict, status: str) -> str:
+          prowler_results: list[dict], native: list[dict], coverage: list[dict], prompt_meta: dict, status: str) -> str:
     e = html.escape
     s = summary or {}
     cards = "".join(f"<div class='card'><span class='sev {k}'>{k}</span><b>{s.get(k, '–')}</b></div>"
@@ -92,7 +133,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
         if n == 1:
             continue
         if n == 9:
-            body.append(f"<h2>9. {title}</h2>{_baseline(findings)}")
+            body.append(f"<h2>9. {title}</h2>{_services(native, coverage)}<h3>Prowler</h3>{_baseline(findings)}")
             continue
         sec = sections.get(n)
         inner = sec["html"] if sec else "<p><i>Not completed in this run.</i></p>"

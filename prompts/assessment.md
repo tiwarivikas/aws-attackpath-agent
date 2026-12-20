@@ -18,7 +18,7 @@ Ask these in one message, and use the defaults if I say "go with defaults":
 - Which AWS CLI profile(s) or accounts. For an AWS Organization, whether you have management-account or delegated-admin access.
 - Which Regions. Default: inventory all enabled Regions, then run the deeper scans only on Regions that contain resources.
 - Which applications are internet-facing, and where the most sensitive data lives. If I don't know, infer it from the inventory and tags, and state your assumptions in the report.
-- Whether you may install the open-source scanner Prowler locally (`uv tool install prowler` or `pipx install prowler`). If not, rely on your own scripts and on Security Hub findings where Security Hub is enabled.
+- Whether you may install the open-source scanner Prowler locally (`uv tool install prowler` or `pipx install prowler`). If not, rely on your own scripts. In either case, read all active Security Hub, Inspector, IAM Access Analyzer and GuardDuty findings in every Region where these services are enabled, and merge them with your own results.
 
 ## 3. Phase A: inventory
 
@@ -85,7 +85,7 @@ Simulation limits, which you must state in the report: simulation has no request
 For each Region, record: GuardDuty (and which features: Runtime Monitoring, S3 protection, EKS, RDS login, Lambda network, Malware Protection), Security Hub and its enabled standards, Inspector (EC2, ECR, Lambda, Lambda code), AWS Config recording, IAM Access Analyzer (external and unused-access analyzers), VPC flow logs, WAF logs, Session Manager logs, CloudTrail. Note which stage of the attack each one would detect, and which stages have no detection.
 
 ### Signs of an existing compromise
-- List open GuardDuty findings, especially `UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.*`, `Backdoor:*`, `CryptoCurrency:*`, `Execution:Runtime/*` and `*:IAMUser/AnomalousBehavior`.
+- List all active GuardDuty findings in every Region, and give the most attention to `UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.*`, `Backdoor:*`, `CryptoCurrency:*`, `Execution:Runtime/*` and `*:IAMUser/AnomalousBehavior`.
 - If CloudTrail is queryable (Athena table or CloudTrail Lake), check for instance role credentials used from IPs outside AWS or outside the instance's own VPC. Group by access key ID, not by session, to avoid false positives from instances that restart and get new IPs. Only run SELECT queries, and tell me the estimated data scanned before running a large query.
 - Report these separately at the top of the report. Do not attempt to contain them; tell me.
 
@@ -109,6 +109,7 @@ If Prowler is allowed, use it for the full baseline, with these precautions (a s
 
 ## 6. Validate before you report
 
+- Merge findings from all sources (your checks, Prowler, Security Hub, Inspector, Access Analyzer, GuardDuty) into one finding per root cause. List every source that flagged it. Set severity from the attack path, not from the highest score any tool gave.
 - Confirm every Critical and High finding with a direct API call (for example, `get-bucket-policy-status`, `describe-snapshot-attribute`, `get-repository-policy`, the security group rules, the role's attached policies). Do not report a finding only because a scanner said so.
 - Exclude or label expected access: service-linked roles, AWS-reserved SSO roles, CDK bootstrap execution roles, the organization's own break-glass and admin roles, and CloudFront-only bucket policies. Explain why they are excluded.
 - Check whether each risky identity is actually in use (attached to a running resource, last used date). Unused high-privilege roles are still findings, but the fix is deletion.

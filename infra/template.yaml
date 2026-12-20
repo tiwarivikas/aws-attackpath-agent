@@ -304,6 +304,22 @@ Resources:
                   - iam:GenerateCredentialReport
                   - iam:GenerateServiceLastAccessedDetails
                   - iam:SimulatePrincipalPolicy
+                  # AWS security service findings (read-only)
+                  - guardduty:ListDetectors
+                  - guardduty:ListFindings
+                  - guardduty:GetFindings
+                  - guardduty:GetDetector
+                  - securityhub:DescribeHub
+                  - securityhub:GetEnabledStandards
+                  - securityhub:ListFindingAggregators
+                  - inspector2:ListFindings
+                  - inspector2:ListCoverage
+                  - inspector2:BatchGetAccountStatus
+                  - access-analyzer:ListAnalyzers
+                  - access-analyzer:ListFindings
+                  - access-analyzer:ListFindingsV2
+                  - access-analyzer:GetFinding
+                  - access-analyzer:GetFindingV2
         - PolicyName: deny-secret-reads
           PolicyDocument:
             Version: "2012-10-17"

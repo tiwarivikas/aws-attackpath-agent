@@ -9,13 +9,14 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
 
-from agent import guard, inventory, prompt_loader, prowler_runner, report, tools
+from agent import guard, inventory, native_findings, prompt_loader, prowler_runner, report, tools
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -82,9 +83,13 @@ Identity used: {f['identity_arn']} (SecurityAudit + ViewOnlyAccess, explicit den
 Regions with resources: {', '.join(f['regions'])}. Home Region: {REGION}.
 Prowler is done: {len(R.prowler_results)} services, {fails} failed checks. Services that did not finish: {bad or 'none'}.
 IAM simulation is done for {len(tools.S.iam_sim)} principals.
+AWS security services: {len(tools.S.native)} active findings ({dict(Counter(f['source'] for f in tools.S.native))}).
+Sources that failed or are off: {[f"{c['source']}@{c['region']}" for c in tools.S.coverage if c['status'] != 'ok'][:30] or 'none'}.
+Consolidated by resource: {len(tools.S.consolidated)} resources, {sum(1 for r in tools.S.consolidated if len(r['sources']) > 1)} flagged by 2+ sources.
 Time budget: {round((tools.S.deadline - time.time()) / 60)} minutes. Call time_left() now and then.
 
-Start with findings_summary() and iam_simulation_results(group="admin_privesc").
+Start with security_findings(source="guardduty") for active threats, then findings_summary(),
+security_findings(), consolidated_resources(min_severity="high") and iam_simulation_results(group="admin_privesc").
 Write report sections as soon as you have content, and call set_summary() before you finish."""
 
 
@@ -99,7 +104,7 @@ def upload_and_notify() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
         page = report.build(R.facts, tools.S.sections, tools.S.summary, tools.S.findings,
-                            R.prowler_results, R.prompt_meta, R.status + (f": {R.error}" if R.error else ""))
+                            R.prowler_results, tools.S.native, tools.S.coverage, R.prompt_meta, R.status + (f": {R.error}" if R.error else ""))
         (run_dir / "report.html").write_text(guard.redact(page))
         (run_dir / "summary.json").write_text(json.dumps(
             {**tools.S.summary, "status": R.status, "error": R.error, "facts": R.facts,
@@ -170,10 +175,11 @@ def main() -> int:
         system_prompt, R.prompt_meta = prompt_loader.load(
             ENV("PROMPT_SOURCE", "bundled"), ENV("PROMPT_REPO", ""), ENV("PROMPT_REF", "main"))
 
-        # Prowler and IAM simulation run side by side, before the agent starts.
+        # Prowler, IAM simulation and the AWS security services run side by side.
         prowler_budget = int(MAX_MIN * 60 * 0.45)
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(3) as pool:
             sim = pool.submit(inventory.iam_simulation, sess, STACK)
+            nat = pool.submit(native_findings.collect, sess, R.facts["regions"])
             pr = pool.submit(prowler_runner.run_all, R.facts["regions"], tools.S.work / "prowler",
                              4, min(600, prowler_budget), min(1500, prowler_budget))
             try:
@@ -182,9 +188,20 @@ def main() -> int:
                 log.exception("prowler phase failed")
                 R.error = f"prowler: {e}"
             tools.S.iam_sim = sim.result()
+            try:
+                tools.S.native, tools.S.coverage = nat.result()
+            except Exception as e:  # noqa: BLE001
+                log.exception("security service findings failed")
+                R.error = (R.error + f"; security services: {e}").strip("; ")
         (tools.S.work / "iam_simulation.json").write_text(json.dumps(tools.S.iam_sim, indent=1, default=str))
         tools.S.findings = prowler_runner.load_findings(tools.S.work / "prowler")
-        log.info("prowler findings=%d principals simulated=%d", len(tools.S.findings), len(tools.S.iam_sim))
+        tools.S.consolidated = native_findings.consolidate(tools.S.native, tools.S.findings)
+        for name, data in (("security_services_findings.json", tools.S.native),
+                           ("security_services_coverage.json", tools.S.coverage),
+                           ("consolidated_by_resource.json", tools.S.consolidated)):
+            (tools.S.work / name).write_text(json.dumps(data, indent=1, default=str))
+        log.info("prowler findings=%d service findings=%d resources=%d principals simulated=%d",
+                 len(tools.S.findings), len(tools.S.native), len(tools.S.consolidated), len(tools.S.iam_sim))
 
         agent = build_agent(system_prompt)
         result = agent(task_message())

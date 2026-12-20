@@ -24,6 +24,9 @@ class State:
     work: Path
     findings: list = []
     iam_sim: list = []
+    native: list = []
+    consolidated: list = []
+    coverage: list = []
     session: boto3.Session
     home_region: str = "us-east-1"
     deadline: float = 0.0
@@ -115,6 +118,70 @@ def iam_simulation_results(group: str = "", principal_contains: str = "",
             and (r.get("allowed") or r.get("granted_but_blocked_by_scp_or_boundary") or r.get("error"))]
     rows.sort(key=lambda r: -sum(len(v) for v in (r.get("allowed") or {}).values()))
     return _out({"total": len(rows), "rows": rows[offset:offset + min(limit, 100)]})
+
+
+@tool
+def security_findings(source: str = "", severity: str = "", type_contains: str = "",
+                      resource_contains: str = "", region: str = "", offset: int = 0, limit: int = 40) -> str:
+    """Active findings from AWS security services, collected before you started.
+
+    Sources: guardduty (threats), securityhub (controls and integrations, without the
+    GuardDuty/Inspector/Prowler copies), inspector (CVEs on EC2, ECR, Lambda) and
+    accessanalyzer (external and unused access). Call with no arguments for counts.
+
+    Args:
+        source: guardduty, securityhub, inspector or accessanalyzer. Empty for all.
+        severity: critical, high, medium, low or informational.
+        type_contains: substring of the finding type or control ID, for example "Backdoor", "IAM.1".
+        resource_contains: substring of the resource ARN or ID.
+        region: AWS Region.
+        offset: start row for paging.
+        limit: rows to return, at most 100.
+    """
+    if not any([source, severity, type_contains, resource_contains, region]):
+        return _out({
+            "total": len(S.native),
+            "by_source_severity": Counter(f"{f['source']}:{f['severity']}" for f in S.native),
+            "top_types": Counter(f"{f['source']}:{f.get('type')}" for f in S.native).most_common(60),
+            "coverage_gaps": [c for c in S.coverage if c["status"] != "ok"],
+        })
+    rows = [f for f in S.native
+            if (not source or f["source"] == source.lower())
+            and (not severity or f["severity"] == severity.lower())
+            and (not type_contains or type_contains.lower() in f"{f.get('type')} {f.get('title')}".lower())
+            and (not resource_contains or resource_contains.lower() in (f.get("resource") or "").lower())
+            and (not region or f.get("region") == region)]
+    rows.sort(key=lambda f: ("critical", "high", "medium", "low").index(f["severity"])
+              if f["severity"] in ("critical", "high", "medium", "low") else 9)
+    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+
+
+@tool
+def consolidated_resources(min_severity: str = "high", source: str = "", threat_only: bool = False,
+                           multi_source_only: bool = False, resource_contains: str = "",
+                           offset: int = 0, limit: int = 40) -> str:
+    """All findings from every source (Prowler, GuardDuty, Security Hub, Inspector,
+    Access Analyzer) grouped by resource, worst first. Use it to find resources that
+    several tools flag, and to merge duplicates into one finding per root cause.
+
+    Args:
+        min_severity: critical, high, medium, low or informational.
+        source: only resources flagged by this source.
+        threat_only: only resources with a GuardDuty finding.
+        multi_source_only: only resources flagged by two or more sources.
+        resource_contains: substring of the resource ARN or ID.
+        offset: start row for paging.
+        limit: rows to return, at most 100.
+    """
+    order = ["critical", "high", "medium", "low", "informational"]
+    cut = order.index(min_severity.lower()) if min_severity.lower() in order else 4
+    rows = [r for r in S.consolidated
+            if (r["max_severity"] in order[:cut + 1])
+            and (not source or source.lower() in r["sources"])
+            and (not threat_only or r["threat"])
+            and (not multi_source_only or len(r["sources"]) > 1)
+            and (not resource_contains or resource_contains.lower() in (r["resource"] or r["resource_key"]).lower())]
+    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
 
 
 @tool
@@ -215,5 +282,6 @@ def record_learning(text: str) -> str:
     return _out({"recorded": len(S.learnings)})
 
 
-ALL = [time_left, findings_summary, query_findings, iam_simulation_results, aws_read,
+ALL = [time_left, findings_summary, query_findings, security_findings, consolidated_resources,
+       iam_simulation_results, aws_read,
        save_evidence, write_section, set_summary, record_learning]

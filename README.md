@@ -1,6 +1,6 @@
 # AWS Attack Path Agent
 
-A read-only security assessment that runs in your own AWS account. It runs Prowler, simulates every role's permissions, and uses a Strands agent on Amazon Bedrock (Claude Opus with extended thinking) to link findings into attack paths. For example: public ALB → EC2 with IMDSv1 → instance role with `ssm:SendCommand *` → every instance → database credentials in user data.
+A read-only security assessment that runs in your own AWS account. It runs Prowler, reads every active GuardDuty, Security Hub, Inspector and IAM Access Analyzer finding, simulates every role's permissions, and uses a Strands agent on Amazon Bedrock (Claude Opus with extended thinking) to link findings into attack paths. For example: public ALB → EC2 with IMDSv1 → instance role with `ssm:SendCommand *` → every instance → database credentials in user data.
 
 The output is one self-contained HTML report in your S3 bucket, plus an email when it is ready.
 
@@ -70,11 +70,14 @@ The commit SHA of your clone is stamped into the image and printed in every repo
 ```
 Fargate task
  ├─ find Regions with resources
- ├─ Prowler, one service at a time, 4 in parallel, 10-minute timeout, one retry   ┐ side by side
- ├─ iam:SimulatePrincipalPolicy for every role and user (sensitive actions)        ┘
+ ├─ Prowler, one service at a time, 4 in parallel, 10-minute timeout, one retry   ┐
+ ├─ iam:SimulatePrincipalPolicy for every role and user (sensitive actions)        │ side by side
+ ├─ active GuardDuty, Security Hub, Inspector, Access Analyzer findings per Region ┘
+ ├─ group all five sources by resource (consolidated_by_resource.json)
  ├─ Strands agent (Bedrock Opus, extended thinking)
  │    follows prompts/assessment.md + prompts/runtime.md
- │    tools: findings, IAM simulation, read-only AWS calls, write report sections
+ │    tools: findings from all sources, IAM simulation, read-only AWS calls, write report sections
+ │    merges duplicates into one finding per root cause, lists every source
  ├─ build report.html, redact secrets, upload to S3
  ├─ email via SNS
  └─ exit → task stops
@@ -87,6 +90,9 @@ Each run writes to `s3://<bucket>/reports/<account>/<run-id>/`:
 | `report.html` | The report (CONFIDENTIAL, inline CSS, no scripts, printable) |
 | `summary.json` | Counts, run status, prompt version |
 | `iam_simulation.json` | Simulated sensitive permissions per principal |
+| `security_services_findings.json` | Active GuardDuty, Security Hub, Inspector and Access Analyzer findings |
+| `security_services_coverage.json` | Which service was on, off or failed in each Region |
+| `consolidated_by_resource.json` | All five sources grouped by resource |
 | `evidence/*.json` | Evidence the agent saved for findings |
 | `prowler/<service>/*` | Raw Prowler CSV and OCSF JSON |
 | `learnings.md` | The agent's suggestions for improving the prompt |
