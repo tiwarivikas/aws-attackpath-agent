@@ -11,7 +11,8 @@
 # CloudShell can be closed as soon as the script prints the report location.
 #
 # Every answer can be preset with an env var (EMAIL, SCHEDULE, SCHEDULE_HOUR, TIMEZONE,
-# PROMPT_SOURCE, MODEL_ID, SCAN_REGIONS, SUBNET_IDS, VPC_ID, ASSIGN_PUBLIC_IP).
+# PROMPT_SOURCE, MODEL_ID, SCAN_REGIONS, SUBNET_IDS, VPC_ID, ASSIGN_PUBLIC_IP, and for an
+# Organization: SCOPE=org, TARGET_OUS, TARGET_ACCOUNTS, EXCLUDE_ACCOUNTS, MAX_CONCURRENCY).
 # NONINTERACTIVE=1 takes the presets or defaults without asking.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -96,9 +97,14 @@ case "$STATUS" in
     echo "  Schedule : $(stack_out ScheduleSummary)"
     echo "  Prompt   : $(stack_param PromptSource) $( [ "$(stack_param PromptSource)" = github ] && stack_param PromptRepo )"
     echo "  Reports  : s3://$(stack_out ReportBucket)/reports/"
+    if [ "$(stack_param OrgMode)" = true ]; then
+      echo "  Scope    : Organization - OUs [$(stack_param TargetOUs)] accounts [$(stack_param TargetAccounts)] exclude [$(stack_param ExcludeAccounts)] (empty = all)"
+    else
+      echo "  Scope    : this account only"
+    fi
     choose ACTION "What do you want to do?" 1 \
       "Use the existing deployment and run a scan now" \
-      "Reconfigure email, schedule or prompt updates" \
+      "Reconfigure email, schedule, accounts to scan or prompt updates" \
       "Update the scanner code from this folder and reconfigure" \
       "Exit"
     case "$ACTION" in
@@ -119,11 +125,91 @@ case "$STATUS" in
     VPC_ID=${VPC_ID:-$(stack_param VpcId)}
     SUBNET_IDS=${SUBNET_IDS:-$(stack_param SubnetIds)}
     ASSIGN_PUBLIC_IP=${ASSIGN_PUBLIC_IP:-$(stack_param AssignPublicIp)}
+    if [ "$(stack_param OrgMode)" = true ]; then
+      SCOPE=${SCOPE:-org}
+      TARGET_OUS=${TARGET_OUS:-$(stack_param TargetOUs)}
+      TARGET_ACCOUNTS=${TARGET_ACCOUNTS:-$(stack_param TargetAccounts)}
+      EXCLUDE_ACCOUNTS=${EXCLUDE_ACCOUNTS:-$(stack_param ExcludeAccounts)}
+      MAX_CONCURRENCY=${MAX_CONCURRENCY:-$(stack_param MaxConcurrency)}
+      NOTIFY_EACH=${NOTIFY_EACH:-$(stack_param NotifyEachAccount)}
+      EXTERNAL_ID=${EXTERNAL_ID:-$(stack_param ExternalId)}
+    fi
     ;;
 esac
 
 # ---------- 2. questions ----------
+ORG_MODE=false
+valid_ids() { # valid_ids "a,b" regex -> fails on the first bad item
+  local x; for x in ${1//,/ }; do [[ "$x" =~ $2 ]] || { warn "not a valid ID: $x"; return 1; }; done
+}
+csv() { echo "$1" | tr ' ;' ',,' | tr -s ',' | sed 's/^,//;s/,$//;s/^-$//'; }
+
+org_questions() {
+  local org mgmt root def kdef ndef
+  org=$(aws organizations describe-organization --output json 2>/dev/null) || {
+    warn "this account cannot read AWS Organizations, so only this account can be scanned"; SCOPE=account; return 0; }
+  mgmt=$(echo "$org" | python3 -c 'import json,sys;print(json.load(sys.stdin)["Organization"]["MasterAccountId"])')
+  MGMT_ACCOUNT=$mgmt
+  def=1; [ "${SCOPE:-}" = org ] && def=2
+  choose SCOPE_CHOICE "What should be scanned?" "$def" "This account only" "Several accounts in the AWS Organization"
+  if [ "$SCOPE_CHOICE" = "This account only" ]; then SCOPE=account; return 0; fi
+  SCOPE=org; ORG_MODE=true
+  if [ "$ACCOUNT" = "$mgmt" ]; then
+    warn "this is the management account. A security account (for example the Control Tower Audit account,"
+    warn "registered as a delegated administrator) is the better place for the scanner."
+  fi
+  root=$(aws organizations list-roots --query 'Roots[0].Id' --output text 2>/dev/null || true)
+  ORG_ROOT=$root
+  if [ -n "$root" ]; then
+    echo "  Top-level OUs (nested OUs are included when you pick an OU):"
+    aws organizations list-organizational-units-for-parent --parent-id "$root" \
+      --query 'OrganizationalUnits[].[Id,Name]' --output text 2>/dev/null | sed 's/^/    /' || true
+    echo "    $root  (root = every account)"
+  fi
+  kdef=1
+  if [ -n "${TARGET_OUS:-}" ] && [ -n "${TARGET_ACCOUNTS:-}" ]; then kdef=4
+  elif [ -n "${TARGET_OUS:-}" ]; then kdef=2
+  elif [ -n "${TARGET_ACCOUNTS:-}" ]; then kdef=3; fi
+  choose TARGET_KIND "Which accounts?" "$kdef" \
+    "All accounts in the Organization" "Specific OUs" "Specific account IDs" "Specific OUs and account IDs"
+  case "$TARGET_KIND" in
+    All*) TARGET_OUS=""; TARGET_ACCOUNTS="" ;;
+    "Specific OUs") TARGET_ACCOUNTS="" ;;
+    "Specific account IDs") TARGET_OUS="" ;;
+  esac
+  if [[ "$TARGET_KIND" == *OUs* ]]; then
+    while :; do
+      ask TARGET_OUS "OU IDs, comma-separated (ou-xxxx-xxxxxxxx)" "${TARGET_OUS:-}"; TARGET_OUS=$(csv "$TARGET_OUS")
+      if [ -n "$TARGET_OUS" ] && valid_ids "$TARGET_OUS" '^(ou-[0-9a-z]{4,32}-[0-9a-z]{8,32}|r-[0-9a-z]{4,32})$'; then break; fi
+      [ "${NONINTERACTIVE:-0}" = 1 ] && die "set TARGET_OUS"; TARGET_OUS=""
+    done
+  fi
+  if [[ "$TARGET_KIND" == *"account IDs"* ]]; then
+    while :; do
+      ask TARGET_ACCOUNTS "Account IDs, comma-separated" "${TARGET_ACCOUNTS:-}"; TARGET_ACCOUNTS=$(csv "$TARGET_ACCOUNTS")
+      if [ -n "$TARGET_ACCOUNTS" ] && valid_ids "$TARGET_ACCOUNTS" '^[0-9]{12}$'; then break; fi
+      [ "${NONINTERACTIVE:-0}" = 1 ] && die "set TARGET_ACCOUNTS"; TARGET_ACCOUNTS=""
+    done
+  fi
+  while :; do
+    ask EXCLUDE_ACCOUNTS "Account IDs to exclude, comma-separated (- for none)" "${EXCLUDE_ACCOUNTS:--}"
+    EXCLUDE_ACCOUNTS=$(csv "$EXCLUDE_ACCOUNTS")
+    if [ -z "$EXCLUDE_ACCOUNTS" ] || valid_ids "$EXCLUDE_ACCOUNTS" '^[0-9]{12}$'; then break; fi
+    [ "${NONINTERACTIVE:-0}" = 1 ] && die "invalid EXCLUDE_ACCOUNTS"; EXCLUDE_ACCOUNTS=""
+  done
+  ask MAX_CONCURRENCY "Accounts to scan at the same time (they share the Bedrock quota)" "${MAX_CONCURRENCY:-3}"
+  [[ "$MAX_CONCURRENCY" =~ ^([1-9]|1[0-9]|20)$ ]] || die "concurrency must be 1-20"
+  ndef=n; [ "${NOTIFY_EACH:-false}" = true ] && ndef=y
+  if yesno "Also email each account's report? (one Organization summary is always sent)" "$ndef"; then NOTIFY_EACH=true; else NOTIFY_EACH=false; fi
+  if [ -z "${EXTERNAL_ID:-}" ] || [ "$EXTERNAL_ID" = not-used-in-single-account-mode ]; then
+    EXTERNAL_ID="attackpath-$(python3 -c 'import secrets;print(secrets.token_hex(12))')"
+  fi
+  ok "scope: OUs [${TARGET_OUS:-all}] accounts [${TARGET_ACCOUNTS:-}] exclude [${EXCLUDE_ACCOUNTS:-none}], $MAX_CONCURRENCY at a time"
+}
+
 if [ "$MODE" != run ]; then
+  info "Scope"
+  org_questions
   info "Notification"
   while :; do
     ask EMAIL "Email for the report-ready message" "${EMAIL:-}"
@@ -213,18 +299,103 @@ if [ "$MODE" = new ] || [ "$MODE" = update ]; then
   [ -n "${VPC_ID:-}" ] && [ -n "${SUBNET_IDS:-}" ] || die "a VPC and subnets are needed"
 fi
 
+# ---------- member account role (Organization mode) ----------
+SS_NAME="${STACK}-member-role"
+OPPREFS='{"RegionConcurrencyType":"PARALLEL","MaxConcurrentPercentage":100,"FailureTolerancePercentage":100}'
+CALLAS=(--call-as SELF)
+ss_wait() {
+  local st
+  while :; do
+    st=$(aws cloudformation describe-stack-set-operation --stack-set-name "$SS_NAME" --operation-id "$1" "${CALLAS[@]}" \
+      --query StackSetOperation.Status --output text 2>/dev/null || echo UNKNOWN)
+    case "$st" in SUCCEEDED) echo; return 0 ;; FAILED|STOPPED|UNKNOWN) echo; return 1 ;; *) printf '.'; sleep 10 ;; esac
+  done
+}
+member_targets() { # one deployment-targets JSON per line
+  python3 -c '
+import json, sys
+root, ous, accts = sys.argv[1], [x for x in sys.argv[2].split(",") if x], [x for x in sys.argv[3].split(",") if x]
+if ous or not accts:
+    print(json.dumps({"OrganizationalUnitIds": ous or [root]}))
+if accts:
+    print(json.dumps({"OrganizationalUnitIds": [root], "Accounts": accts, "AccountFilterType": "INTERSECTION"}))
+' "$ORG_ROOT" "${TARGET_OUS:-}" "${TARGET_ACCOUNTS:-}"
+}
+write_member_commands() {
+  local f=member-role-commands.sh hub_role
+  hub_role=$(stack_out TaskRoleArn)
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# Run in CloudShell of the MANAGEMENT account (or a StackSets delegated administrator),'
+    echo '# from a clone of this repo. Deploys the read-only scanner role to member accounts.'
+    echo 'set -euo pipefail'
+    echo "aws cloudformation create-stack-set --stack-set-name $SS_NAME --template-body file://infra/member-role.yaml \\"
+    echo "  --parameters ParameterKey=HubRoleArn,ParameterValue=$hub_role ParameterKey=ExternalId,ParameterValue=$EXTERNAL_ID \\"
+    echo "  --capabilities CAPABILITY_NAMED_IAM --permission-model SERVICE_MANAGED \\"
+    echo "  --auto-deployment Enabled=true,RetainStacksOnAccountRemoval=false"
+    member_targets | while read -r t; do
+      echo "aws cloudformation create-stack-instances --stack-set-name $SS_NAME --regions $REGION \\"
+      echo "  --deployment-targets '$t' --operation-preferences '$OPPREFS'"
+    done
+  } > "$f"
+  chmod +x "$f"
+  warn "wrote ./$f. Run it in the management account, then start a scan with ./deploy.sh."
+  warn "Or register this account as a StackSets delegated administrator and rerun ./deploy.sh."
+}
+deploy_member_role() {
+  info "Deploying the read-only scanner role to member accounts (StackSet $SS_NAME)"
+  [ "$ACCOUNT" != "${MGMT_ACCOUNT:-}" ] && CALLAS=(--call-as DELEGATED_ADMIN)
+  local hub_role op t status=ok
+  local -a params
+  hub_role=$(stack_out TaskRoleArn)
+  params=("ParameterKey=HubRoleArn,ParameterValue=$hub_role" "ParameterKey=ExternalId,ParameterValue=$EXTERNAL_ID")
+  if aws cloudformation describe-stack-set --stack-set-name "$SS_NAME" "${CALLAS[@]}" >/dev/null 2>&1; then
+    if op=$(aws cloudformation update-stack-set --stack-set-name "$SS_NAME" "${CALLAS[@]}" \
+        --template-body file://infra/member-role.yaml --parameters "${params[@]}" --capabilities CAPABILITY_NAMED_IAM \
+        --operation-preferences "$OPPREFS" --query OperationId --output text 2>/dev/null); then
+      ss_wait "$op" || status=partial
+    fi
+  elif ! aws cloudformation create-stack-set --stack-set-name "$SS_NAME" "${CALLAS[@]}" \
+      --description "Read-only role for the AWS Attack Path Agent hub in $ACCOUNT" \
+      --template-body file://infra/member-role.yaml --parameters "${params[@]}" --capabilities CAPABILITY_NAMED_IAM \
+      --permission-model SERVICE_MANAGED --auto-deployment Enabled=true,RetainStacksOnAccountRemoval=false \
+      >/dev/null 2>"${TMPDIR:-/tmp}/ss.err"; then
+    warn "could not create the StackSet from this account: $(head -c 300 "${TMPDIR:-/tmp}/ss.err")"
+    write_member_commands
+    return 0
+  fi
+  while read -r t; do
+    [ -n "$t" ] || continue
+    if op=$(aws cloudformation create-stack-instances --stack-set-name "$SS_NAME" "${CALLAS[@]}" \
+        --deployment-targets "$t" --regions "$REGION" --operation-preferences "$OPPREFS" \
+        --query OperationId --output text 2>/dev/null); then
+      ss_wait "$op" || status=partial
+    fi
+  done < <(member_targets)
+  if [ "$status" = ok ]; then ok "member role deployed (new accounts in these OUs get it automatically)"
+  else warn "some member accounts did not get the role. See StackSet $SS_NAME in the CloudFormation console."; fi
+  if [ -n "${MGMT_ACCOUNT:-}" ] && [ "$ACCOUNT" != "$MGMT_ACCOUNT" ]; then
+    warn "StackSets never deploy to the management account ($MGMT_ACCOUNT). To scan it too, deploy"
+    warn "infra/member-role.yaml there as a normal stack with HubRoleArn=$hub_role ExternalId=$EXTERNAL_ID"
+  fi
+}
+
 # ---------- 3. deploy the stack ----------
 if [ "$MODE" != run ]; then
   info "Deploying stack $STACK (2-4 minutes)"
   SCHED_PARAM=$SCHEDULE; [ "$SCHEDULE" = once ] && SCHED_PARAM=none
   aws cloudformation deploy --stack-name "$STACK" --template-file infra/template.yaml \
-    --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --tags app=attackpath-agent \
+    --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset --tags app=attackpath-agent \
     --parameter-overrides \
       "NotificationEmail=$EMAIL" "Schedule=$SCHED_PARAM" "ScheduleHour=${SCHEDULE_HOUR:-2}" \
       "ScheduleTimezone=${TIMEZONE:-Asia/Kolkata}" "ModelId=$MODEL_ID" "BedrockRegion=${BEDROCK_REGION:-}" \
       "ScanRegions=${SCAN_REGIONS:-auto}" "PromptSource=$PROMPT_SOURCE" "PromptRepo=$GH_REPO" "PromptRef=$GH_REF" \
-      "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" "AssignPublicIp=${ASSIGN_PUBLIC_IP:-ENABLED}" >/dev/null
+      "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" "AssignPublicIp=${ASSIGN_PUBLIC_IP:-ENABLED}" \
+      "OrgMode=$ORG_MODE" "TargetOUs=${TARGET_OUS:-}" "TargetAccounts=${TARGET_ACCOUNTS:-}" \
+      "ExcludeAccounts=${EXCLUDE_ACCOUNTS:-}" "MaxConcurrency=${MAX_CONCURRENCY:-3}" \
+      "NotifyEachAccount=${NOTIFY_EACH:-false}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
   ok "stack ready"
+  if [ "$ORG_MODE" = true ]; then deploy_member_role; fi
 fi
 
 BUCKET=$(stack_out ReportBucket)
@@ -270,7 +441,14 @@ fi
 # ---------- 5. run now ----------
 RUN_NOW=y
 if [ "$MODE" = reconfigure ]; then RUN_NOW=n; fi
-if [ "$MODE" = run ] || yesno "Start a scan now?" "$RUN_NOW"; then
+if [ "$(stack_param OrgMode)" = true ]; then ORG_MODE=true; fi
+if [ "$ORG_MODE" = true ] && { [ "$MODE" = run ] || yesno "Start an Organization scan now?" "$RUN_NOW"; }; then
+  info "Starting the Organization scan (Step Functions)"
+  EXEC=$(aws stepfunctions start-execution --state-machine-arn "$(stack_out OrgStateMachineArn)" --input '{}' \
+    --query executionArn --output text)
+  ok "started. Progress: https://console.aws.amazon.com/states/home?region=$REGION#/v2/executions/details/$EXEC"
+  STARTED=org
+elif [ "$ORG_MODE" != true ] && { [ "$MODE" = run ] || yesno "Start a scan now?" "$RUN_NOW"; }; then
   info "Starting the scan on Fargate"
   TASK=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASKDEF" --launch-type FARGATE --count 1 \
     --started-by deploy.sh \
@@ -286,6 +464,13 @@ echo
 echo "${B}Done. You can close CloudShell now.${N}"
 echo
 [ "${STARTED:-0}" = 1 ] && echo "  Scan      : running. It takes 1-4 hours and stops by itself."
+if [ "${STARTED:-0}" = org ]; then
+  echo "  Scan      : running, ${MAX_CONCURRENCY:-$(stack_param MaxConcurrency)} accounts at a time. Each takes 1-4 hours; tasks stop by themselves."
+  echo "  Org report: s3://$BUCKET/org-reports/<run-id>/index.html (one email when all accounts are done)"
+  echo "  One-off run on other accounts or OUs (overrides the saved scope for that run):"
+  echo "    aws stepfunctions start-execution --state-machine-arn $(stack_out OrgStateMachineArn) \\"
+  echo "      --input '{\"accounts\":[\"111122223333\"],\"ous\":[],\"exclude\":[]}'"
+fi
 echo "  Schedule  : $(stack_out ScheduleSummary)"
 echo "  Reports   : s3://$BUCKET/reports/$ACCOUNT/<run-id>/report.html"
 echo "  Console   : $(stack_out ReportsConsoleUrl)"

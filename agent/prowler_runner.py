@@ -37,11 +37,12 @@ def list_services() -> list[str]:
     return FALLBACK_SERVICES
 
 
-def _run_one(svc: str, regions: list[str], out_root: Path, timeout_s: int) -> dict:
+def _run_one(svc: str, regions: list[str], out_root: Path, timeout_s: int, role: list[str]) -> dict:
     out_dir = out_root / svc
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["prowler", "aws", "--service", svc, "-M", "csv", "json-ocsf",
            "-o", str(out_dir), "-F", svc, "--no-banner", "--ignore-exit-code-3"]
+    cmd += role
     if regions:
         cmd += ["-f", *regions]
     with open(out_dir / "prowler.log", "w") as logf:
@@ -56,17 +57,20 @@ def _run_one(svc: str, regions: list[str], out_root: Path, timeout_s: int) -> di
 
 
 def run_all(regions: list[str], out_root: Path, parallel: int = 4,
-            timeout_s: int = 600, retry_timeout_s: int = 1500) -> list[dict]:
+            timeout_s: int = 600, retry_timeout_s: int = 1500,
+            role_arn: str = "", external_id: str = "") -> list[dict]:
+    # Prowler assumes the member role itself and refreshes the credentials on long runs.
+    role = ["-R", role_arn, "-I", external_id, "-T", "3600"] if role_arn else []
     services = list_services()
     log.info("prowler: %d services, %d in parallel, regions=%s", len(services), parallel, regions or "all")
     with ThreadPoolExecutor(parallel) as pool:
-        results = list(pool.map(lambda s: _run_one(s, regions, out_root, timeout_s), services))
+        results = list(pool.map(lambda s: _run_one(s, regions, out_root, timeout_s, role), services))
     failed = [r["service"] for r in results if r["status"] != "ok"]
     if failed:
         log.info("prowler: retrying %d services once: %s", len(failed), failed)
         with ThreadPoolExecutor(parallel) as pool:
             retried = {r["service"]: r for r in pool.map(
-                lambda s: _run_one(s, regions, out_root, retry_timeout_s), failed)}
+                lambda s: _run_one(s, regions, out_root, retry_timeout_s, role), failed)}
         results = [retried.get(r["service"], r) for r in results]
         for r in results:
             if r["service"] in retried:

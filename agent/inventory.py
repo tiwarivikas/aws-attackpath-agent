@@ -1,5 +1,7 @@
 """Deterministic pre-passes: account facts, Regions with resources, IAM simulation."""
+import json
 import logging
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 import boto3
@@ -119,11 +121,41 @@ def _simulate(iam, arn: str) -> dict:
     return {"allowed": groups, "granted_but_blocked_by_scp_or_boundary": sorted(blocked)}
 
 
-def iam_simulation(sess: boto3.Session, own_stack: str) -> list[dict]:
+def external_trusts(doc, own_account: str) -> list[dict]:
+    """Principals outside this account that a role trusts (for cross-account attack paths)."""
+    if isinstance(doc, str):
+        doc = json.loads(urllib.parse.unquote(doc))
+    out = []
+    stmts = doc.get("Statement", []) if doc else []
+    for st in stmts if isinstance(stmts, list) else [stmts]:
+        if st.get("Effect") != "Allow":
+            continue
+        prin = st.get("Principal", {})
+        cond = st.get("Condition") or {}
+        guarded = any(k in json.dumps(cond) for k in ("sts:ExternalId", "aws:PrincipalOrgID", "aws:PrincipalOrgPaths"))
+        if prin == "*":
+            out.append({"kind": "any", "principal": "*", "guarded": guarded})
+            continue
+        for kind in ("AWS", "Federated"):
+            vals = prin.get(kind, []) if isinstance(prin, dict) else []
+            for v in [vals] if isinstance(vals, str) else vals:
+                acct = v if v.isdigit() else (v.split(":")[4] if v.startswith("arn:") and len(v.split(":")) > 4 else "")
+                if kind == "AWS" and (v == "*" or (acct and acct != own_account)):
+                    out.append({"kind": "account", "principal": v, "account": acct or "*", "guarded": guarded})
+                elif kind == "Federated":
+                    out.append({"kind": "federated", "principal": v, "guarded": bool(cond)})
+    return out
+
+
+def iam_simulation(sess: boto3.Session, own_stack: str, own_account: str = "") -> list[dict]:
     iam = sess.client("iam", config=CFG)
-    principals = []
+    principals, trusts = [], {}
     for page in iam.get_paginator("list_roles").paginate():
         principals += [("role", r["Arn"], r.get("Path", "/")) for r in page["Roles"]]
+        for r in page["Roles"]:
+            t = external_trusts(r.get("AssumeRolePolicyDocument"), own_account)
+            if t:
+                trusts[r["Arn"]] = t
     for page in iam.get_paginator("list_users").paginate():
         principals += [("user", u["Arn"], u.get("Path", "/")) for u in page["Users"]]
     log.info("iam simulation: %d principals", len(principals))
@@ -131,6 +163,8 @@ def iam_simulation(sess: boto3.Session, own_stack: str) -> list[dict]:
     def one(p):
         kind, arn, path = p
         row = {"type": kind, "arn": arn, "expected": _expected(arn, path, own_stack)}
+        if arn in trusts:
+            row["external_trust"] = trusts[arn]
         try:
             row.update(_simulate(iam, arn))
         except Exception as e:  # noqa: BLE001
@@ -147,3 +181,26 @@ def iam_simulation(sess: boto3.Session, own_stack: str) -> list[dict]:
             except Exception:  # noqa: BLE001
                 pass
     return rows
+
+
+def assumed_session(role_arn: str, external_id: str, region: str) -> boto3.Session:
+    """Session on a member account role that refreshes itself.
+
+    Role chaining (task role -> member role) caps sessions at one hour, and a scan
+    runs for hours, so the credentials must renew on their own.
+    """
+    from botocore.credentials import DeferredRefreshableCredentials
+    from botocore.session import get_session
+
+    sts = boto3.client("sts", region_name=region, config=CFG)
+
+    def refresh():
+        c = sts.assume_role(RoleArn=role_arn, RoleSessionName="attackpath-scan",
+                            ExternalId=external_id, DurationSeconds=3600)["Credentials"]
+        return {"access_key": c["AccessKeyId"], "secret_key": c["SecretAccessKey"],
+                "token": c["SessionToken"], "expiry_time": c["Expiration"].isoformat()}
+
+    bs = get_session()
+    bs._credentials = DeferredRefreshableCredentials(refresh_using=refresh, method="assume-role")
+    bs.set_config_variable("region", region)
+    return boto3.Session(botocore_session=bs, region_name=region)

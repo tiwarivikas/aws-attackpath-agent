@@ -1,0 +1,134 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AWS Attack Path Agent - member account role. Read-only role that the scanner in the
+  hub (security) account assumes. Deployed to member accounts by a service-managed StackSet.
+
+Parameters:
+  HubRoleArn:
+    Type: String
+    Description: ARN of the scanner task role in the hub account.
+  ExternalId:
+    Type: String
+    Description: Shared value the hub must present to assume member roles (confused-deputy guard, not a secret).
+    MinLength: 16
+  RoleName:
+    Type: String
+    Default: AttackPathScannerRole
+
+Resources:
+  ScannerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Read-only role for the AWS Attack Path Agent (assumed from the hub account)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref HubRoleArn }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { sts:ExternalId: !Ref ExternalId }
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/SecurityAudit
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess
+      Policies:
+        - PolicyName: prowler-additions-readonly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Resource: "*"
+                Action:
+                  - account:Get*
+                  - appstream:Describe*
+                  - appstream:List*
+                  - backup:List*
+                  - backup:Get*
+                  - bedrock:List*
+                  - bedrock:Get*
+                  - cloudtrail:GetInsightSelectors
+                  - codeartifact:List*
+                  - codebuild:BatchGet*
+                  - codebuild:ListReportGroups
+                  - cognito-idp:GetUserPoolMfaConfig
+                  - dlm:Get*
+                  - drs:Describe*
+                  - ds:Get*
+                  - ds:Describe*
+                  - ds:List*
+                  - dynamodb:GetResourcePolicy
+                  - ec2:GetEbsEncryptionByDefault
+                  - ec2:GetSnapshotBlockPublicAccessState
+                  - ec2:GetInstanceMetadataDefaults
+                  - ecr:Describe*
+                  - ecr:GetRegistryScanningConfiguration
+                  - elasticfilesystem:DescribeBackupPolicy
+                  - glue:GetSecurityConfiguration*
+                  - glue:SearchTables
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:GetFunctionUrlConfig
+                  - lambda:GetPolicy
+                  - lightsail:GetRelationalDatabases
+                  - macie2:GetMacieSession
+                  - macie2:GetAutomatedDiscoveryConfiguration
+                  - s3:GetAccountPublicAccessBlock
+                  - shield:DescribeProtection
+                  - shield:GetSubscriptionState
+                  - securityhub:GetFindings
+                  - servicecatalog:Describe*
+                  - servicecatalog:List*
+                  - ssm:GetDocument
+                  - ssm-incidents:List*
+                  - states:ListTagsForResource
+                  - support:Describe*
+                  - tag:GetTagKeys
+                  - wellarchitected:List*
+                  - iam:GenerateCredentialReport
+                  - iam:GenerateServiceLastAccessedDetails
+                  - iam:SimulatePrincipalPolicy
+                  - guardduty:ListDetectors
+                  - guardduty:ListFindings
+                  - guardduty:GetFindings
+                  - guardduty:GetDetector
+                  - securityhub:DescribeHub
+                  - securityhub:GetEnabledStandards
+                  - securityhub:ListFindingAggregators
+                  - inspector2:ListFindings
+                  - inspector2:ListCoverage
+                  - inspector2:BatchGetAccountStatus
+                  - access-analyzer:ListAnalyzers
+                  - access-analyzer:ListFindings
+                  - access-analyzer:GetFinding
+        - PolicyName: deny-secret-reads
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Deny
+                Resource: "*"
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:BatchGetSecretValue
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameterHistory
+                  - kms:Decrypt
+                  - ec2:GetPasswordData
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - codecommit:GetFile
+                  - codecommit:GetBlob
+                  - rds-db:connect
+                  - redshift:GetClusterCredentials
+                  - sts:GetFederationToken
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt ScannerRole.Arn

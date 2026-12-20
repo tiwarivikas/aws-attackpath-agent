@@ -69,12 +69,51 @@ Parameters:
   TaskMemory:
     Type: String
     Default: "8192"
+  # ---------- Organization mode ----------
+  OrgMode:
+    Type: String
+    AllowedValues: ["false", "true"]
+    Default: "false"
+    Description: Scan several accounts of the AWS Organization from this (hub) account.
+  TargetOUs:
+    Type: String
+    Default: ""
+    Description: OU or root IDs to scan, comma-separated (includes nested OUs). Empty with no TargetAccounts = all accounts.
+  TargetAccounts:
+    Type: String
+    Default: ""
+    Description: Account IDs to scan, comma-separated. Combined with TargetOUs.
+  ExcludeAccounts:
+    Type: String
+    Default: ""
+    Description: Account IDs never to scan, comma-separated.
+  MaxConcurrency:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 20
+    Description: Accounts scanned at the same time (Bedrock quota is shared).
+  NotifyEachAccount:
+    Type: String
+    AllowedValues: ["false", "true"]
+    Default: "false"
+    Description: Email per account in addition to the one Organization summary.
+  MemberRoleName:
+    Type: String
+    Default: AttackPathScannerRole
+  ExternalId:
+    Type: String
+    Description: Shared value the hub must present to assume member roles (confused-deputy guard, not a secret).
+    Default: "not-used-in-single-account-mode"
 
 Conditions:
   HasSchedule: !Not [!Equals [!Ref Schedule, none]]
   IsDaily: !Equals [!Ref Schedule, daily]
   IsWeekly: !Equals [!Ref Schedule, weekly]
   BedrockInStackRegion: !Equals [!Ref BedrockRegion, ""]
+  IsOrg: !Equals [!Ref OrgMode, "true"]
+  SingleSchedule: !And [!Condition HasSchedule, !Not [!Condition IsOrg]]
+  OrgSchedule: !And [!Condition HasSchedule, !Condition IsOrg]
 
 Resources:
   # ---------- storage ----------
@@ -237,6 +276,7 @@ Resources:
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-scanner-${AWS::Region}
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -362,6 +402,29 @@ Resources:
               - Effect: Allow
                 Action: sns:Publish
                 Resource: !Ref Topic
+              - Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource: [!GetAtt ReportBucket.Arn, !Sub "${ReportBucket.Arn}/*"]
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ReportBucket.Arn}/org-reports/*
+        - !If
+          - IsOrg
+          - PolicyName: org-scan
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: sts:AssumeRole
+                  Resource: !Sub arn:${AWS::Partition}:iam::*:role/${MemberRoleName}
+                  Condition:
+                    StringEquals: { aws:ResourceOrgID: "${aws:PrincipalOrgID}" }
+                - Effect: Allow
+                  Action:
+                    - organizations:Describe*
+                    - organizations:List*
+                  Resource: "*"
+          - !Ref AWS::NoValue
 
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -398,11 +461,13 @@ Resources:
             - { Name: PROMPT_REPO, Value: !Ref PromptRepo }
             - { Name: PROMPT_REF, Value: !Ref PromptRef }
             - { Name: STACK_NAME, Value: !Ref AWS::StackName }
+            - { Name: MEMBER_ROLE_NAME, Value: !Ref MemberRoleName }
+            - { Name: EXTERNAL_ID, Value: !Ref ExternalId }
 
   # ---------- schedule ----------
   SchedulerRole:
     Type: AWS::IAM::Role
-    Condition: HasSchedule
+    Condition: SingleSchedule
     Properties:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -428,7 +493,7 @@ Resources:
 
   ScanSchedule:
     Type: AWS::Scheduler::Schedule
-    Condition: HasSchedule
+    Condition: SingleSchedule
     Properties:
       Description: !Sub Attack path scan (${Schedule})
       ScheduleExpression: !If
@@ -452,6 +517,270 @@ Resources:
               SecurityGroups: [!Ref SecurityGroup]
               AssignPublicIp: !Ref AssignPublicIp
 
+  # ---------- Organization mode: resolve targets -> scan each account -> roll-up ----------
+  ResolverRole:
+    Type: AWS::IAM::Role
+    Condition: IsOrg
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: resolve
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - organizations:ListAccounts
+                  - organizations:ListAccountsForParent
+                  - organizations:ListChildren
+                  - organizations:DescribeAccount
+                Resource: "*"
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ReportBucket.Arn}/org-reports/*
+
+  Resolver:
+    Type: AWS::Lambda::Function
+    Condition: IsOrg
+    Properties:
+      Description: Attack path agent - turns OUs / account IDs / exclusions into the list of accounts to scan
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      MemorySize: 256
+      Role: !GetAtt ResolverRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Ref ReportBucket
+          TARGET_OUS: !Ref TargetOUs
+          TARGET_ACCOUNTS: !Ref TargetAccounts
+          EXCLUDE_ACCOUNTS: !Ref ExcludeAccounts
+          HUB_ACCOUNT: !Ref AWS::AccountId
+      Code:
+        ZipFile: |
+          # Tested by tests/test_resolver.py, which runs this exact code.
+          import datetime, json, os, re
+          import boto3
+
+          org = boto3.client("organizations")
+          s3 = boto3.client("s3")
+
+
+          def split(v):
+              if isinstance(v, list):
+                  return [str(x).strip() for x in v if str(x).strip()]
+              return [x for x in re.split(r"[,\s]+", v or "") if x]
+
+
+          def accounts_under(parent):
+              out = []
+              for p in org.get_paginator("list_accounts_for_parent").paginate(ParentId=parent):
+                  out += p["Accounts"]
+              for p in org.get_paginator("list_children").paginate(ParentId=parent, ChildType="ORGANIZATIONAL_UNIT"):
+                  for c in p["Children"]:
+                      out += accounts_under(c["Id"])
+              return out
+
+
+          def handler(event, context):
+              inp = (event or {}).get("input") or {}
+              ous = split(inp.get("ous", os.environ.get("TARGET_OUS", "")))
+              accts = split(inp.get("accounts", os.environ.get("TARGET_ACCOUNTS", "")))
+              excl = set(split(inp.get("exclude", os.environ.get("EXCLUDE_ACCOUNTS", ""))))
+              bad = [x for x in accts + list(excl) if not re.fullmatch(r"\d{12}", x)]
+              bad += [x for x in ous if not re.fullmatch(r"(ou-[0-9a-z]{4,32}-[0-9a-z]{8,32}|r-[0-9a-z]{4,32})", x)]
+              if bad:
+                  raise ValueError(f"invalid account or OU IDs: {bad}")
+              everyone = {}
+              for p in org.get_paginator("list_accounts").paginate():
+                  for a in p["Accounts"]:
+                      everyone[a["Id"]] = a
+              chosen = {}
+              if not ous and not accts:
+                  chosen = dict(everyone)
+              for ou in ous:
+                  for a in accounts_under(ou):
+                      chosen[a["Id"]] = a
+              for a in accts:
+                  chosen[a] = everyone.get(a, {"Id": a, "Name": "", "State": "NOT_IN_ORGANIZATION"})
+              targets, skipped = [], []
+              for aid, a in sorted(chosen.items()):
+                  state = a.get("State") or a.get("Status")
+                  if aid in excl:
+                      skipped.append({"id": aid, "name": a.get("Name", ""), "reason": "excluded"})
+                  elif state != "ACTIVE":
+                      skipped.append({"id": aid, "name": a.get("Name", ""), "reason": f"account state {state}"})
+                  else:
+                      targets.append({"id": aid, "name": a.get("Name", "")})
+              run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              doc = {"run_id": run_id, "targets": targets, "skipped": skipped,
+                     "selection": {"ous": ous, "accounts": accts, "exclude": sorted(excl)}}
+              s3.put_object(Bucket=os.environ["BUCKET"], Key=f"org-reports/{run_id}/targets.json",
+                            Body=json.dumps(doc, indent=1).encode(), ServerSideEncryption="aws:kms")
+              return {"run_id": run_id, "accounts": [t["id"] for t in targets], "count": len(targets),
+                      "skipped": len(skipped)}
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Condition: IsOrg
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: run
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt Resolver.Arn
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-scanner:*
+                Condition:
+                  ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn }
+              - Effect: Allow
+                Action: [ecs:StopTask, ecs:DescribeTasks]
+                Resource: "*"
+                Condition:
+                  ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn }
+              - Effect: Allow
+                Action: [events:PutTargets, events:PutRule, events:DescribeRule]
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForECSTaskRule
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt TaskRole.Arn, !GetAtt ExecutionRole.Arn]
+
+  OrgScan:
+    Type: AWS::StepFunctions::StateMachine
+    Condition: IsOrg
+    Properties:
+      RoleArn: !GetAtt StateMachineRole.Arn
+      DefinitionSubstitutions:
+        Resolver: !GetAtt Resolver.Arn
+        Cluster: !GetAtt Cluster.Arn
+        TaskDef: !Ref TaskDefinition
+        Subnets: !Join ['","', !Ref SubnetIds]
+        Sg: !Ref SecurityGroup
+        PublicIp: !Ref AssignPublicIp
+        MaxConcurrency: !Ref MaxConcurrency
+        NotifyEach: !Ref NotifyEachAccount
+      DefinitionString: |
+        {
+          "Comment": "Attack path scan across Organization accounts",
+          "StartAt": "ResolveTargets",
+          "States": {
+            "ResolveTargets": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": { "FunctionName": "${Resolver}", "Payload": { "input.$": "$" } },
+              "ResultSelector": { "run_id.$": "$.Payload.run_id", "accounts.$": "$.Payload.accounts" },
+              "ResultPath": "$.targets",
+              "Next": "ScanAccounts"
+            },
+            "ScanAccounts": {
+              "Type": "Map",
+              "ItemsPath": "$.targets.accounts",
+              "MaxConcurrency": ${MaxConcurrency},
+              "ItemSelector": { "account.$": "$$.Map.Item.Value", "run_id.$": "$.targets.run_id" },
+              "ItemProcessor": {
+                "ProcessorConfig": { "Mode": "INLINE" },
+                "StartAt": "Scan",
+                "States": {
+                  "Scan": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::ecs:runTask.sync",
+                    "Parameters": {
+                      "Cluster": "${Cluster}",
+                      "TaskDefinition": "${TaskDef}",
+                      "LaunchType": "FARGATE",
+                      "NetworkConfiguration": { "AwsvpcConfiguration": {
+                        "Subnets": ["${Subnets}"], "SecurityGroups": ["${Sg}"], "AssignPublicIp": "${PublicIp}" } },
+                      "Overrides": { "ContainerOverrides": [ { "Name": "scanner", "Environment": [
+                        { "Name": "TARGET_ACCOUNT_ID", "Value.$": "$.account" },
+                        { "Name": "RUN_ID", "Value.$": "$.run_id" },
+                        { "Name": "NOTIFY", "Value": "${NotifyEach}" } ] } ] }
+                    },
+                    "Retry": [ { "ErrorEquals": ["ECS.AmazonECSException", "States.Timeout"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 } ],
+                    "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ScanFailed" } ],
+                    "End": true
+                  },
+                  "ScanFailed": { "Type": "Pass", "End": true }
+                }
+              },
+              "ResultPath": "$.scans",
+              "Next": "Rollup"
+            },
+            "Rollup": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::ecs:runTask.sync",
+              "Parameters": {
+                "Cluster": "${Cluster}",
+                "TaskDefinition": "${TaskDef}",
+                "LaunchType": "FARGATE",
+                "NetworkConfiguration": { "AwsvpcConfiguration": {
+                  "Subnets": ["${Subnets}"], "SecurityGroups": ["${Sg}"], "AssignPublicIp": "${PublicIp}" } },
+                "Overrides": { "ContainerOverrides": [ { "Name": "scanner", "Environment": [
+                  { "Name": "MODE", "Value": "rollup" },
+                  { "Name": "RUN_ID", "Value.$": "$.targets.run_id" } ] } ] }
+              },
+              "End": true
+            }
+          }
+        }
+
+  OrgSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: OrgSchedule
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref OrgScan
+
+  OrgScanSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: OrgSchedule
+    Properties:
+      Description: !Sub Attack path scan across Organization accounts (${Schedule})
+      ScheduleExpression: !If
+        - IsDaily
+        - !Sub cron(0 ${ScheduleHour} * * ? *)
+        - !If [IsWeekly, !Sub "cron(0 ${ScheduleHour} ? * SUN *)", !Sub "cron(0 ${ScheduleHour} 1 * ? *)"]
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: ENABLED
+      Target:
+        Arn: !Ref OrgScan
+        RoleArn: !GetAtt OrgSchedulerRole.Arn
+        Input: "{}"
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
 Outputs:
   ReportBucket: { Value: !Ref ReportBucket }
   ReportsConsoleUrl:
@@ -463,5 +792,12 @@ Outputs:
   RepositoryUri: { Value: !GetAtt Repository.RepositoryUri }
   TopicArn: { Value: !Ref Topic }
   LogGroup: { Value: !Ref LogGroup }
+  TaskRoleArn: { Value: !GetAtt TaskRole.Arn }
+  OrgStateMachineArn:
+    Condition: IsOrg
+    Value: !Ref OrgScan
+  OrgReportsConsoleUrl:
+    Condition: IsOrg
+    Value: !Sub https://s3.console.aws.amazon.com/s3/buckets/${ReportBucket}?prefix=org-reports/&region=${AWS::Region}
   ScheduleSummary:
     Value: !If [HasSchedule, !Sub "${Schedule} at ${ScheduleHour}:00 ${ScheduleTimezone}", "none (run on demand)"]

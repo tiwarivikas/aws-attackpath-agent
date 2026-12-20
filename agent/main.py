@@ -35,11 +35,16 @@ THINKING = int(ENV("THINKING_BUDGET", "16000"))
 MAX_TOKENS = int(ENV("MAX_TOKENS", "32000"))
 STACK = ENV("STACK_NAME", "attackpath-agent")
 WORK = Path(ENV("WORK_DIR", "/work"))
+MODE = ENV("MODE", "scan")
+TARGET = ENV("TARGET_ACCOUNT_ID", "")
+MEMBER_ROLE = ENV("MEMBER_ROLE_NAME", "AttackPathScannerRole")
+EXTERNAL_ID = ENV("EXTERNAL_ID", "")
+NOTIFY = ENV("NOTIFY", "true").lower() == "true"
 
 
 class Run:
     started = time.time()
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = ENV("RUN_ID") or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     facts: dict = {}
     prowler_results: list = []
     prompt_meta: dict = {}
@@ -141,7 +146,7 @@ def upload_and_notify() -> None:
         lines.append(f"Prompt improvement suggestions: {len(tools.S.learnings)} (learnings.md)")
     subject = f"[AttackPath] {R.status}: {s.get('critical_paths', '?')} critical paths - {acct}"[:100]
     try:
-        if TOPIC:
+        if TOPIC and NOTIFY:
             boto3.client("sns", region_name=REGION).publish(TopicArn=TOPIC, Subject=subject, Message="\n".join(lines))
     except Exception:  # noqa: BLE001
         log.exception("sns publish failed")
@@ -163,7 +168,20 @@ def main() -> int:
     tools.S.work.mkdir(parents=True, exist_ok=True)
     tools.S.deadline = R.started + MAX_MIN * 60
     tools.S.home_region = REGION
-    sess = boto3.Session(region_name=REGION)
+    hub = boto3.Session(region_name=REGION)
+    role_arn = ""
+    try:
+        if TARGET and TARGET != hub.client("sts").get_caller_identity()["Account"]:
+            role_arn = f"arn:aws:iam::{TARGET}:role/{MEMBER_ROLE}"
+            sess = inventory.assumed_session(role_arn, EXTERNAL_ID, REGION)
+            sess.client("sts").get_caller_identity()  # fail now, not hours later
+        else:
+            sess = hub
+    except Exception as e:  # noqa: BLE001
+        R.facts = {"account_id": TARGET or "unknown"}
+        R.error = f"cannot use the scanner role in {TARGET}: {e}"
+        upload_and_notify()
+        return 1
     tools.S.session = sess
     threading.Thread(target=watchdog, daemon=True).start()
     try:
@@ -178,10 +196,10 @@ def main() -> int:
         # Prowler, IAM simulation and the AWS security services run side by side.
         prowler_budget = int(MAX_MIN * 60 * 0.45)
         with ThreadPoolExecutor(3) as pool:
-            sim = pool.submit(inventory.iam_simulation, sess, STACK)
+            sim = pool.submit(inventory.iam_simulation, sess, STACK, R.facts["account_id"])
             nat = pool.submit(native_findings.collect, sess, R.facts["regions"])
             pr = pool.submit(prowler_runner.run_all, R.facts["regions"], tools.S.work / "prowler",
-                             4, min(600, prowler_budget), min(1500, prowler_budget))
+                             4, min(600, prowler_budget), min(1500, prowler_budget), role_arn, EXTERNAL_ID)
             try:
                 R.prowler_results = pr.result(timeout=prowler_budget * 2 + 120)
             except Exception as e:  # noqa: BLE001
@@ -218,4 +236,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if MODE == "rollup":
+        from agent import rollup
+        sys.exit(rollup.main())
     sys.exit(main())

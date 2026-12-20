@@ -26,19 +26,20 @@ def _get(url: str) -> bytes:
     return data
 
 
-def _bundled(reason: str = "") -> tuple[str, dict]:
-    text = "\n\n".join((BUNDLED / f).read_text() for f in FILES)
+def _bundled(reason: str = "", files: list[str] | None = None) -> tuple[str, dict]:
+    text = "\n\n".join((BUNDLED / f).read_text() for f in files or FILES)
     sha = (BUNDLED.parent / "SOURCE_SHA").read_text().strip() if (BUNDLED.parent / "SOURCE_SHA").exists() else "unknown"
     return text, {"source": "bundled", "sha": sha, "note": reason}
 
 
-def load(source: str, repo: str, ref: str) -> tuple[str, dict]:
+def load(source: str, repo: str, ref: str, files: list[str] | None = None) -> tuple[str, dict]:
+    files = files or FILES
     if source != "github" or not repo or repo == "none":
-        return _bundled()
+        return _bundled(files=files)
     try:
         commit = json.loads(_get(f"https://api.github.com/repos/{repo}/commits/{ref}"))
         sha = commit["sha"]
-        parts = [_get(f"https://raw.githubusercontent.com/{repo}/{sha}/prompts/{f}").decode() for f in FILES]
+        parts = [_get(f"https://raw.githubusercontent.com/{repo}/{sha}/prompts/{f}").decode() for f in files]
         meta = {"source": "github", "repo": repo, "ref": ref, "sha": sha,
                 "url": f"https://github.com/{repo}/tree/{sha}/prompts",
                 "changes": f"https://github.com/{repo}/commits/{ref}/prompts"}
@@ -46,4 +47,4 @@ def load(source: str, repo: str, ref: str) -> tuple[str, dict]:
         return "\n\n".join(parts), meta
     except Exception as e:  # noqa: BLE001
         log.warning("github prompt fetch failed, using bundled copy: %s", e)
-        return _bundled(f"github fetch failed: {e}")
+        return _bundled(f"github fetch failed: {e}", files)
