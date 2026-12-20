@@ -282,8 +282,11 @@ for pid in (l.strip() for l in sys.stdin):
     if (scope == "global") != (geo == "global"):
         continue
     rows.append(((family == "opus"), major, minor, pid))
-for r in sorted(rows, reverse=True):
-    print(r[3])
+shown = {True: 0, False: 0}
+for r in sorted(rows, reverse=True):  # newest 3 Opus, then newest 2 Sonnet
+    if shown[r[0]] < (3 if r[0] else 2):
+        shown[r[0]] += 1
+        print(r[3])
 ' "$INFERENCE_SCOPE")
   fi
   [ "${#CANDIDATES[@]}" -gt 0 ] || die "no Claude Opus or Sonnet inference profile for '$INFERENCE_SCOPE' in ${BEDROCK_REGION:-$REGION}. Try the other inference location, or set MODEL_ID."
