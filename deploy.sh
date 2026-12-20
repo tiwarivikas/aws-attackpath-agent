@@ -23,11 +23,30 @@ REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/nu
 export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
 USER_MODEL_ID="${MODEL_ID:-}"  # an explicit MODEL_ID skips automatic model choice
 
-B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; RD=$'\e[31m'; N=$'\e[0m'
-info() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
-ok()   { printf '%s ok%s %s\n' "$G" "$N" "$*"; }
-warn() { printf '%s  !%s %s\n' "$Y" "$N" "$*"; }
-die()  { printf '%sERROR:%s %s\n' "$RD" "$N" "$*" >&2; exit 1; }
+# ---------- colours (off with NO_COLOR=1 or when output is not a terminal) ----------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\e[1m'; N=$'\e[0m'; DIM=$'\e[38;5;245m'
+  G=$'\e[1;38;5;120m'     # default / ok
+  Y=$'\e[1;38;5;221m'     # question
+  C=$'\e[1;38;5;81m'      # step header
+  O=$'\e[38;5;81m'        # option number
+  RD=$'\e[1;38;5;203m'    # error
+  W=$'\e[1;38;5;214m'     # warning / action needed
+  L=$'\e[4;38;5;111m'     # link
+else
+  B=""; N=""; DIM=""; G=""; Y=""; C=""; O=""; RD=""; W=""; L=""
+fi
+STEP=0
+info() { # section header with a step number
+  STEP=$((STEP + 1))
+  local t="━━ Step $STEP · $* "
+  printf '\n%s%s%s%s\n' "$C" "$t" "$(printf '━%.0s' $(seq 1 $((60 - ${#t} > 4 ? 60 - ${#t} : 4))))" "$N"
+}
+ok()   { printf ' %s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf ' %s⚠%s %s\n' "$W" "$N" "$*"; }
+die()  { printf '%s✖ ERROR:%s %s\n' "$RD" "$N" "$*" >&2; exit 1; }
+note() { printf '%s  %s%s\n' "$DIM" "$*" "$N"; }
+link() { printf '    %s%s%s\n' "$L" "$*" "$N"; }
 TTY=/dev/tty; [ -r "$TTY" ] || TTY=/dev/stdin
 
 # ask VAR "question" default  -> preset env value wins over default
@@ -35,10 +54,11 @@ ask() {
   local __v=$1 q=$2 def ans
   def=${!1:-${3:-}}
   if [ "${NONINTERACTIVE:-0}" = 1 ]; then printf -v "$__v" '%s' "$def"; return; fi
-  read -r -p "  $q${def:+ [$def]}: " ans <"$TTY" || true
+  read -r -p "${Y}? $q${N}${def:+ [${G}$def${N}]}: ${B}" ans <"$TTY" || true
+  printf '%s' "$N"
   printf -v "$__v" '%s' "${ans:-$def}"
 }
-# choose VAR "question" default-index opt1 opt2 ...
+# choose VAR "question" default-index opt1 opt2 ...   (sets VAR to the option text)
 choose() {
   local __v=$1 q=$2 def=$3; shift 3
   local opts=("$@") i ans
@@ -46,14 +66,21 @@ choose() {
     for i in "${opts[@]}"; do [ "$i" = "${!__v}" ] && return; done
   fi
   if [ "${NONINTERACTIVE:-0}" = 1 ]; then printf -v "$__v" '%s' "${opts[$((def-1))]}"; return; fi
-  echo "  $q"
-  for i in "${!opts[@]}"; do echo "    $((i+1))) ${opts[$i]}"; done
-  read -r -p "  Choose [${def}]: " ans <"$TTY" || true
+  printf '%s? %s%s\n' "$Y" "$q" "$N"
+  for i in "${!opts[@]}"; do
+    if [ $((i + 1)) = "$def" ]; then
+      printf '    %s%d)%s %s%s%s  %s(default)%s\n' "$O" $((i+1)) "$N" "$G" "${opts[$i]}" "$N" "$G" "$N"
+    else
+      printf '    %s%d)%s %s\n' "$O" $((i+1)) "$N" "${opts[$i]}"
+    fi
+  done
+  read -r -p "  Choose [${G}${def}${N}]: ${B}" ans <"$TTY" || true
+  printf '%s' "$N"
   ans=${ans:-$def}
   [[ "$ans" =~ ^[0-9]+$ ]] && [ "$ans" -ge 1 ] && [ "$ans" -le "${#opts[@]}" ] || die "invalid choice: $ans"
   printf -v "$__v" '%s' "${opts[$((ans-1))]}"
 }
-yesno() { local a; ask a "$1 (y/n)" "$2"; [[ "$a" =~ ^[Yy] ]]; }
+yesno() { local a; ask a "$1 ${N}(y/n)${Y}" "$2"; [[ "$a" =~ ^[Yy] ]]; }
 
 stack_out()   { aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
 stack_param() { aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text 2>/dev/null | sed 's/^None$//'; }
@@ -70,8 +97,8 @@ echo "  Region  : $REGION"
 echo "  You are : $CALLER"
 echo "  Stack   : $STACK"
 echo
-echo "  The scanner is read-only. It reads configuration and permissions in this"
-echo "  account and never changes them. Setup itself creates the stack above."
+note "The scanner is read-only. It reads configuration and permissions in this"
+note "account and never changes them. Setup itself creates the stack above."
 yesno "Is this the right account to assess?" "y" || die "stopped. Switch account or Region and run again."
 
 # GitHub repo of this clone, for the prompt auto-update option.
@@ -164,7 +191,7 @@ org_questions() {
   root=$(aws organizations list-roots --query 'Roots[0].Id' --output text 2>/dev/null || true)
   ORG_ROOT=$root
   if [ -n "$root" ]; then
-    echo "  Top-level OUs (nested OUs are included when you pick an OU):"
+    note "Top-level OUs (nested OUs are included when you pick an OU):"
     aws organizations list-organizational-units-for-parent --parent-id "$root" \
       --query 'OrganizationalUnits[].[Id,Name]' --output text 2>/dev/null | sed 's/^/    /' || true
     echo "    $root  (root = every account)"
@@ -233,16 +260,17 @@ if [ "$MODE" != run ]; then
 
   info "Prompt updates"
   if [ "$GH_REPO" != none ]; then
-    echo "  The agent follows the assessment prompt in prompts/. Maintainers improve it"
-    echo "  over time from what scans learn. Review the current prompt here:"
-    echo "    https://github.com/$GH_REPO/blob/$GH_REF/prompts/assessment.md"
-    echo "    https://github.com/$GH_REPO/blob/$GH_REF/prompts/runtime.md"
-    echo "  History of changes: https://github.com/$GH_REPO/commits/$GH_REF/prompts"
-    echo "  Each report names the exact prompt commit it used."
-    echo "  A prompt change cannot widen access: tools and the read-only role are fixed by this stack."
+    note "The agent follows the assessment prompt in prompts/. Maintainers improve it"
+    note "over time from what scans learn. Review the current prompt here:"
+    link "https://github.com/$GH_REPO/blob/$GH_REF/prompts/assessment.md"
+    link "https://github.com/$GH_REPO/blob/$GH_REF/prompts/runtime.md"
+    note "History of changes:"
+    link "https://github.com/$GH_REPO/commits/$GH_REF/prompts"
+    note "Each report names the exact prompt commit it used."
+    note "A prompt change cannot widen access: tools and the read-only role are fixed by this stack."
     DEF=n; [ "${PREV_PROMPT_SOURCE:-}" = github ] && DEF=y
     [ -n "${PROMPT_SOURCE:-}" ] && { [ "$PROMPT_SOURCE" = github ] && DEF=y || DEF=n; }
-    if yesno "Pull the latest prompt from GitHub at the start of every scan?" "$DEF"; then
+    if yesno "Pull the latest prompt from GitHub before every scan?" "$DEF"; then
       PROMPT_SOURCE=github
     else
       PROMPT_SOURCE=bundled; ok "using the prompt in this folder, frozen at $SRC_SHA"
@@ -255,11 +283,11 @@ fi
 
 if [ "$MODE" != run ]; then
   info "AI model (Amazon Bedrock)"
-  echo "  Where may Bedrock process the scan data (findings and settings, never secrets)?"
-  echo "    Global   - any AWS Region worldwide; newest models, best capacity"
-  echo "    In-Region - only inside this Region's geography (for example India for ap-south-1)"
+  note "Bedrock processes findings and settings only, never secrets."
   local_def=1; [ "${INFERENCE_SCOPE:-}" = regional ] && local_def=2
-  choose SCOPE_PICK "Inference location" "$local_def" "Global (default)" "In-Region only (data stays in this geography)"
+  choose SCOPE_PICK "Where may Bedrock process the scan data?" "$local_def" \
+    "Global          ${DIM}any AWS Region; newest models, best capacity${N}" \
+    "In-Region only  ${DIM}data stays in this geography (India for ap-south-1)${N}"
   case "$SCOPE_PICK" in Global*) INFERENCE_SCOPE=global ;; *) INFERENCE_SCOPE=regional ;; esac
 
   if [ -n "${USER_MODEL_ID:-}" ]; then
@@ -302,14 +330,18 @@ for r in sorted(rows, reverse=True):  # newest 3 Opus, then newest 2 Sonnet
     [ "$seen" = 1 ] && continue
     SHOWN+=("$c")
     LABELS+=("$(python3 -c '
-import sys
+import re, sys
 from agent.cost import bedrock_prices
-mid, first = sys.argv[1], sys.argv[2] == "1"
+mid, first, dim, n, g = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4], sys.argv[5]
 (pi, po, _, _), _ = bedrock_prices(mid)
-fam = "Opus - deepest analysis, recommended" if "opus" in mid else "Sonnet - faster, about half the cost"
+m = re.search(r"claude-(opus|sonnet)-(\d+)(?:-(\d))?(?!\d)", mid)
+ver = (m.group(2) + ("." + m.group(3) if m.group(3) else "")) if m else ""
+name = ("Claude " + m.group(1).title() + " " + ver) if m else mid
+what = "deepest analysis" if "opus" in mid else "faster, about half the cost"
 price = f"${pi:g} in / ${po:g} out per 1M tokens" if pi else "price unknown"
-print(f"{mid}   [{fam}; {price}]")
-' "$c" "$([ "$c" = "${CANDIDATES[0]}" ] && echo 1 || echo 0)")")
+star = f"{g}★ recommended{n}  " if first else ""
+print(f"{name:<18} {star}{dim}{what} · {price}{n}")
+' "$c" "$([ "$c" = "${CANDIDATES[0]}" ] && echo 1 || echo 0)" "$DIM" "$N" "$G")")
   done
   DEF_IX=1
   if [ -n "${PREV_MODEL_ID:-}" ]; then
@@ -327,7 +359,7 @@ print(f"{mid}   [{fam}; {price}]")
   while [ -z "$MODEL_ID" ]; do
     if [ "${#SHOWN[@]}" -gt 1 ]; then
       choose MODEL_PICK "Which model should the agent use?" "$DEF_IX" "${LABELS[@]}"
-      PICKED=${MODEL_PICK%% *}
+      for i in "${!LABELS[@]}"; do [ "${LABELS[$i]}" = "$MODEL_PICK" ] && PICKED=${SHOWN[$i]}; done
     else
       PICKED=${SHOWN[0]}
     fi
@@ -486,7 +518,7 @@ confirm_email_now() {
     "Without this click, no report email will arrive." \
     "The scan still runs, and reports are still saved in S3."
   [ "${NONINTERACTIVE:-0}" = 1 ] && return 0
-  echo "  Waiting for the click (up to 10 minutes). Press Enter to skip waiting."
+  note "Waiting for the click (up to 10 minutes). Press Enter to skip waiting."
   local i
   for i in $(seq 1 60); do
     if [ "$(pending_subs)" = 0 ]; then echo; ok "email confirmed. Report emails will reach $email"; return 0; fi
@@ -514,7 +546,7 @@ if [ "$MODE" != run ]; then
       "NotifyEachAccount=${NOTIFY_EACH:-false}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
   ok "stack ready"
   if [ "$(pending_subs)" != 0 ]; then
-    ok "AWS has sent a confirmation email to $EMAIL. Please check your inbox now."
+    warn "AWS has sent a confirmation email to ${B}$EMAIL${N}. Check your inbox now."
   fi
   if [ "$ORG_MODE" = true ]; then deploy_member_role; fi
 fi
