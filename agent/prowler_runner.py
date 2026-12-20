@@ -62,9 +62,11 @@ def _run_one_inner(svc: str, regions: list[str], out_root: Path, timeout_s: int,
             rc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, timeout=timeout_s).returncode
         except subprocess.TimeoutExpired:
             return {"service": svc, "status": "timeout", "timeout_s": timeout_s}
-    files = list(out_dir.rglob("*.ocsf.json"))
-    if rc != 0 or not files:
+    if rc != 0:
         return {"service": svc, "status": "failed", "rc": rc}
+    # Prowler exits 0 and writes no file when the service has nothing to check.
+    if not list(out_dir.rglob("*.ocsf.json")):
+        return {"service": svc, "status": "ok", "note": "no resources"}
     return {"service": svc, "status": "ok"}
 
 
