@@ -1,0 +1,4 @@
+# Fake credentials used as test fixtures for the redaction code in agent/guard.py
+99f1b75738c4f872c98633e172044e1d87783721:tests/test_guard.py:aws-access-token:24
+99f1b75738c4f872c98633e172044e1d87783721:tests/test_guard.py:jwt:27
+99f1b75738c4f872c98633e172044e1d87783721:tests/test_guard.py:private-key:29

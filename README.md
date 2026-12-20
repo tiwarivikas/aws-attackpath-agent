@@ -142,3 +142,7 @@ pip install -r agent/requirements.txt pytest
 pytest -q
 docker build -t attackpath .
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
