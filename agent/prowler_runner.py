@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -37,7 +38,18 @@ def list_services() -> list[str]:
     return FALLBACK_SERVICES
 
 
+_DONE = {"n": 0, "total": 0}
+
+
 def _run_one(svc: str, regions: list[str], out_root: Path, timeout_s: int, role: list[str]) -> dict:
+    t0 = time.time()
+    r = _run_one_inner(svc, regions, out_root, timeout_s, role)
+    _DONE["n"] += 1
+    log.info("prowler: %s %s in %ds (%d/%d done)", svc, r["status"], time.time() - t0, _DONE["n"], _DONE["total"])
+    return r
+
+
+def _run_one_inner(svc: str, regions: list[str], out_root: Path, timeout_s: int, role: list[str]) -> dict:
     out_dir = out_root / svc
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["prowler", "aws", "--service", svc, "-M", "csv", "json-ocsf",
@@ -62,12 +74,14 @@ def run_all(regions: list[str], out_root: Path, parallel: int = 4,
     # Prowler assumes the member role itself and refreshes the credentials on long runs.
     role = ["-R", role_arn, "-I", external_id, "-T", "3600"] if role_arn else []
     services = list_services()
+    _DONE.update(n=0, total=len(services))
     log.info("prowler: %d services, %d in parallel, regions=%s", len(services), parallel, regions or "all")
     with ThreadPoolExecutor(parallel) as pool:
         results = list(pool.map(lambda s: _run_one(s, regions, out_root, timeout_s, role), services))
     failed = [r["service"] for r in results if r["status"] != "ok"]
     if failed:
         log.info("prowler: retrying %d services once: %s", len(failed), failed)
+        _DONE.update(n=0, total=len(failed))
         with ThreadPoolExecutor(parallel) as pool:
             retried = {r["service"]: r for r in pool.map(
                 lambda s: _run_one(s, regions, out_root, retry_timeout_s, role), failed)}

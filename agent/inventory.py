@@ -171,8 +171,17 @@ def iam_simulation(sess: boto3.Session, own_stack: str, own_account: str = "") -
             row["error"] = str(e)[:200]
         return row
 
+    done = {"n": 0}
+
+    def tracked(p):
+        row = one(p)
+        done["n"] += 1
+        if done["n"] % 100 == 0 or done["n"] == len(principals):
+            log.info("iam simulation: %d/%d principals", done["n"], len(principals))
+        return row
+
     with ThreadPoolExecutor(6) as pool:
-        rows = list(pool.map(one, principals))
+        rows = list(pool.map(tracked, principals))
     for r in rows:
         if r.get("allowed") and r["type"] == "role":
             try:
