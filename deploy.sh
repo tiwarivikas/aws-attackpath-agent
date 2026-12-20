@@ -137,16 +137,28 @@ case "$STATUS" in
     else
       echo "  Scope    : this account only"
     fi
-    choose ACTION "What do you want to do?" 1 \
-      "Use the existing deployment and run a scan now" \
-      "Reconfigure email, schedule, accounts to scan or prompt updates" \
-      "Update the scanner code from this folder and reconfigure" \
+    # Which code is deployed? CodeBuild tags the image with the commit it was built from.
+    DEPLOYED_SHA=$(aws ecr describe-images --repository-name "$(stack_out RepositoryUri | cut -d/ -f2-)" \
+      --image-ids imageTag=latest --query 'imageDetails[0].imageTags' --output text 2>/dev/null \
+      | tr '\t' '\n' | grep -v '^latest$' | head -1 || true)
+    NEW_CODE=0; ACT_DEF=1
+    if [ -n "$DEPLOYED_SHA" ] && [ "$DEPLOYED_SHA" != "$SRC_SHA" ]; then NEW_CODE=1; ACT_DEF=2; fi
+    if [ "$NEW_CODE" = 1 ]; then
+      warn "the code in this folder (${B}$SRC_SHA${N}) differs from the deployed scanner (${B}$DEPLOYED_SHA${N}). Choose 2 to update."
+    else
+      echo "  Code     : $SRC_SHA (up to date)"
+    fi
+    echo
+    choose ACTION "What do you want to do?" "$ACT_DEF" \
+      "Run a scan now                  ${DIM}keep code and settings as they are${N}" \
+      "UPDATE the scanner and scan     ${DIM}rebuild from this folder's code (~5 min), review settings, then scan${N}" \
+      "CHANGE settings only            ${DIM}email, schedule, model, accounts, prompt updates; no rebuild, no scan${N}" \
       "Exit"
     case "$ACTION" in
-      Use*)         MODE=run ;;
-      Reconfigure*) MODE=reconfigure ;;
-      Update*)      MODE=update ;;
-      *)            exit 0 ;;
+      Run*)    MODE=run ;;
+      UPDATE*) MODE=update ;;
+      CHANGE*) MODE=reconfigure ;;
+      *)       exit 0 ;;
     esac
     # Prefill answers from the deployed stack.
     EMAIL=${EMAIL:-$(stack_param NotificationEmail)}

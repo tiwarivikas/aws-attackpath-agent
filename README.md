@@ -140,11 +140,14 @@ Container Insights with enhanced observability is on for the scan cluster, so th
 
 ## Run it again or change it
 
-Run `./deploy.sh` again. It finds the existing stack and offers to:
+Run the setup command again. It finds the existing deployment and asks:
 
-1. Use the existing deployment and run a scan now
-2. Reconfigure email, schedule, accounts to scan or prompt updates (no rebuild)
-3. Update the scanner code from this folder and reconfigure
+| Choice | What it does | When to use it |
+|---|---|---|
+| 1. Run a scan now | Starts a scan with the code and settings already deployed | An extra scan, nothing changed |
+| 2. UPDATE the scanner and scan | Rebuilds the image from the folder's latest code (about 5 minutes), lets you review settings (press Enter to keep each one), then starts a scan | After a `git pull` brings new code. This is the default when new code is found |
+| 3. CHANGE settings only | Email, schedule, model, accounts to scan, prompt updates. No rebuild, and no scan unless you ask | You only want different settings |
+| 4. Exit | Changes nothing | |
 
 To remove everything except the reports: `./destroy.sh`. To delete the reports too: `./destroy.sh --delete-reports`.
 
