@@ -107,6 +107,44 @@ If Prowler is allowed, use it for the full baseline, with these precautions (a s
 - If a service still doesn't finish (IAM often hangs on accounts with hundreds of roles), cover it with your own checks and say so in the report.
 - Triage its secret-scanning results: hits inside `node_modules`, `.map` files or vendored SDKs are usually false positives. Hits in environment variables, user data and the function's own source are usually real.
 
+## 5b. Phase D: attacker traces and incident readiness
+
+Attackers in AWS accounts follow the same few steps and leave the same traces. Check for the gaps they use and the traces they leave. Use CloudTrail `LookupEvents` (the last 90 days of management events, read-only) for the event checks.
+
+- **Long-lived keys:** IAM users with access keys, keys older than 90 days or unused for 90 days, and no SCP that blocks `iam:CreateAccessKey` or `iam:CreateUser`. Recent `CreateAccessKey`, `CreateUser` and `CreateLoginProfile` events.
+- **IMDSv1:** instances that still allow IMDSv1, and no enforcement (no account-level IMDS default per Region, no SCP or launch template requiring `HttpTokens=required`).
+- **Public instances:** instances with public IPs, VPC Block Public Access off, and Security Hub or Access Analyzer exposure findings.
+- **Logging off:** no Organization or multi-Region trail, no S3 data events for sensitive buckets, no VPC Flow Logs on VPCs with workloads.
+- **Logging and detection tampering:** `StopLogging`, `DeleteTrail`, `UpdateTrail`, `PutEventSelectors`, `DeleteFlowLogs`, `DeleteLogGroup`, `StopConfigurationRecorder`, `DeleteDetector`, `UpdateDetector`, `DisableSecurityHub`, `LeaveOrganization`.
+- **GuardDuty gaps:** Regions without GuardDuty, and protection plans left off (S3, EKS, Malware Protection, Lambda, RDS, Runtime Monitoring).
+- **Root user:** no MFA on root, root access keys, and any root activity in the last 90 days.
+- **KMS and backups:** `ScheduleKeyDeletion`, `DisableKey` and `PutKeyPolicy` events, `DeleteRecoveryPoint` and `DeleteBackupVault` events, and backup vaults without Backup Vault Lock.
+- **Backdoors:** roles whose trust policy was changed recently (`UpdateAssumeRolePolicy`) or that trust accounts outside the Organization, Lambda functions and EventBridge rules nobody can explain (recently created, no tags, odd names), and resources in Regions the customer does not otherwise use.
+- **Cross-account access:** IAM Access Analyzer external-access findings, and `AssumeRole` from unexpected principals (GuardDuty anomaly findings).
+- **Secrets:** principals that can read many secrets at once (`secretsmanager:GetSecretValue` or `ssm:GetParameter*` on `*`).
+- **Cost abuse:** no AWS Budgets, no Cost Anomaly Detection monitor, and Bedrock model invocation logging off where Bedrock is used.
+- **Contacts and response:** no security alternate contact on the account, and AWS Security Incident Response not enabled.
+- **Organizations:** CloudTrail and other logs go to a separate log archive account, not to a bucket in a workload account.
+
+Treat a tampering, deletion or root-use event as a possible sign of compromise until it is explained. Report it at the top with who did it, from where (source IP, user agent) and when. The scanner's own setup can create some of these events (for example `PutRolePolicy` on its own roles); label those as expected.
+
+**Incident readiness score.** Score these 15 items as pass or fail, and report the score as passed out of 15:
+1. Organization or multi-Region CloudTrail with log file validation.
+2. Trail logs in a separate log archive account (Organizations), or in a bucket that workload roles cannot delete from.
+3. S3 data events on sensitive buckets.
+4. VPC Flow Logs on every VPC with workloads.
+5. GuardDuty on in every enabled Region.
+6. GuardDuty protection plans on (S3, EKS, Malware Protection, Lambda, RDS, Runtime Monitoring where those services are used).
+7. Security Hub on, with at least one standard.
+8. Root user has MFA and no access keys.
+9. No IAM user access keys older than 90 days.
+10. IMDSv2 required on all instances.
+11. Backup Vault Lock on vaults that hold critical backups.
+12. AWS Budgets and Cost Anomaly Detection set up.
+13. Security alternate contact set.
+14. AWS Security Incident Response enabled, or a documented incident runbook with tested access.
+15. Bedrock model invocation logging on (pass if Bedrock is not used).
+
 ## 6. Validate before you report
 
 - Merge findings from all sources (your checks, Prowler, Security Hub, Inspector, Access Analyzer, GuardDuty) into one finding per root cause. List every source that flagged it. Set severity from the attack path, not from the highest score any tool gave.
@@ -120,13 +158,17 @@ If Prowler is allowed, use it for the full baseline, with these precautions (a s
 Produce one self-contained HTML file (inline CSS, no external scripts, fonts or CDNs, readable offline and printable). Generate it from a script and the saved JSON, so it can be rerun. Include:
 
 1. **Header:** account ID and alias, Regions scanned, date, the identity used, "read-only scan", CONFIDENTIAL.
-2. **Executive summary:** counts by severity, three to five sentences on the overall exposure in plain language, and any signs of existing compromise.
+2. **Executive summary:** counts by severity, three to five sentences on the overall exposure in plain language, and any signs of existing compromise. Then:
+   - a **Fix first** list for the three gaps attackers use most: long-lived access keys, public EC2 instances, and IMDSv1. For each, give the count and the worst example in this account, or "none found";
+   - the **incident readiness score** (passed out of 15), with the failed items named.
 3. **Critical attack paths:** a table or simple inline diagram, one row per entry point: entry point → foothold → credential → what it can reach → impact, with severity, the controls in place and the controls missing at each step.
-4. **Key findings,** sorted by severity. For each: title, severity, *why it matters* (which attack stage it enables), *evidence* (resource names or ARNs, Region, the exact setting), *fix* (specific steps, with example CLI commands or policy JSON), effort, the risk of making the change, and the remediation phase.
+4. **Key findings,** sorted by severity. For each: title, severity, *why it matters* (which attack stage it enables), *evidence* (resource names or ARNs, Region, the exact setting), *fix* (specific steps, with example CLI commands or policy JSON), a **safe fix** line, effort, the risk of making the change, and the remediation phase.
+   - The **safe fix** is the first step that can be undone: deactivate an access key instead of deleting it, add a deny policy instead of removing permissions, take a snapshot before you change an instance, and restrict a security group instead of deleting it.
+   - For signs of compromise, point to the AWS Systems Manager containment runbooks, and say they are for the customer to run after review: [`AWSSupport-ContainEC2Instance`](https://docs.aws.amazon.com/systems-manager-automation-runbooks/latest/userguide/automation-awssupport-containec2instance.html), [`AWSSupport-ContainS3Resource`](https://docs.aws.amazon.com/systems-manager-automation-runbooks/latest/userguide/automation-awssupport-contains3resource.html), and `AWSSupport-ContainIAMPrincipal` (see the [runbook reference](https://docs.aws.amazon.com/systems-manager-automation-runbooks/latest/userguide/)). Never run them yourself.
 5. **Broad permissions:** every workload identity with its tier, exposure (public, running, IMDSv1), policies, the sensitive actions allowed, and used versus granted services.
 6. **Internet-facing endpoints:** WAF coverage by resource type, a table of web ACLs (rate rules, managed groups, Count-mode groups, logging, recommended groups missing), and the endpoints without WAF.
 7. **Data stores and external access:** network exposure, secrets locations, public or shared resources.
-8. **Detection and logging coverage:** a Region-by-service matrix.
+8. **Detection and logging coverage:** a Region-by-service matrix, the CloudTrail traces found (tampering, KMS and backup, persistence, root use) with who, when and from where, and the 15-item incident readiness checklist with pass or fail and evidence for each.
 9. **Full baseline results:** failed checks grouped by check, with collapsible resource lists.
 10. **Remediation plan in phases:**
     - Phase 0, contain (24–48 hours): remove admin-equivalent and lateral-movement permissions from internet-reachable workloads, rotate exposed secrets, close open database and admin ports, remove public access.

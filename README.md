@@ -29,12 +29,43 @@ The scan then runs on Fargate. **You can close CloudShell** as soon as the scrip
 
 Confirm the "AWS Notification - Subscription Confirmation" email once, or the report email will not arrive.
 
+## Scan several accounts in an AWS Organization
+
+Run the same command in CloudShell of a **security account** (for example the Control Tower Audit account) and choose **Several accounts in the AWS Organization**. Then pick which accounts:
+
+| Choice | What gets scanned |
+|---|---|
+| All accounts in the Organization | every active account |
+| Specific OUs | every account in those OUs, nested OUs included |
+| Specific account IDs | only those accounts |
+| Specific OUs and account IDs | both, combined |
+
+Every choice also takes a list of account IDs to **exclude**, and how many accounts to scan at the same time (default 3; they share the Bedrock quota). Suspended accounts and accounts outside the Organization are skipped and listed in the report.
+
+```
+Security account (hub)                                  Each member account
+Scheduler → Step Functions                              AttackPathScannerRole (read-only,
+  1. resolve targets (Lambda: OUs + IDs − exclusions)   from a service-managed StackSet,
+  2. Map, N at a time: Fargate scan per account ──────► trusts only the hub task role
+  3. roll-up task: org report + one email                + ExternalId)
+```
+
+- The setup deploys the member role with a **service-managed StackSet**. New accounts in the chosen OUs get it automatically. This needs the management account, or a hub account registered as a StackSets delegated administrator. If neither applies, the script writes `member-role-commands.sh` for an admin to run in the management account.
+- StackSets never deploy to the management account. To scan it too, deploy `infra/member-role.yaml` there as a normal stack (the script prints the parameters).
+- Reports: one per account in `reports/<account>/<run-id>/`, plus `org-reports/<run-id>/index.html` with every account, **cross-account attack paths** (roles that another account can assume, rated by whether that account has critical paths or active threats, or is outside the Organization), SCPs and delegated administrators.
+- One-off run on other accounts, without changing the saved scope:
+
+```bash
+aws stepfunctions start-execution --state-machine-arn <OrgStateMachineArn> \
+  --input '{"accounts":["111122223333"],"ous":["ou-ab12-xxxxxxxx"],"exclude":["444455556666"]}'
+```
+
 ## Run it again or change it
 
 Run `./deploy.sh` again. It finds the existing stack and offers to:
 
 1. Use the existing deployment and run a scan now
-2. Reconfigure email, schedule or prompt updates (no rebuild)
+2. Reconfigure email, schedule, accounts to scan or prompt updates (no rebuild)
 3. Update the scanner code from this folder and reconfigure
 
 To remove everything except the reports: `./destroy.sh`. To delete the reports too: `./destroy.sh --delete-reports`.
@@ -72,7 +103,8 @@ Fargate task
  ├─ find Regions with resources
  ├─ Prowler, one service at a time, 4 in parallel, 10-minute timeout, one retry   ┐
  ├─ iam:SimulatePrincipalPolicy for every role and user (sensitive actions)        │ side by side
- ├─ active GuardDuty, Security Hub, Inspector, Access Analyzer findings per Region ┘
+ ├─ active GuardDuty, Security Hub, Inspector, Access Analyzer findings per Region │
+ ├─ CloudTrail traces, last 90 days (tampering, KMS/backup, backdoors, root use)   ┘
  ├─ group all five sources by resource (consolidated_by_resource.json)
  ├─ Strands agent (Bedrock Opus, extended thinking)
  │    follows prompts/assessment.md + prompts/runtime.md
@@ -93,9 +125,18 @@ Each run writes to `s3://<bucket>/reports/<account>/<run-id>/`:
 | `security_services_findings.json` | Active GuardDuty, Security Hub, Inspector and Access Analyzer findings |
 | `security_services_coverage.json` | Which service was on, off or failed in each Region |
 | `consolidated_by_resource.json` | All five sources grouped by resource |
+| `cloudtrail_traces.json` | Tampering, deletion, persistence and root-use events from the last 90 days |
 | `evidence/*.json` | Evidence the agent saved for findings |
 | `prowler/<service>/*` | Raw Prowler CSV and OCSF JSON |
 | `learnings.md` | The agent's suggestions for improving the prompt |
+
+## What the report adds for incident response
+
+- **Fix first:** the three gaps attackers use most in AWS, each with a count and the worst example: long-lived access keys, public EC2 instances, and IMDSv1.
+- **Attacker traces:** CloudTrail events such as `StopLogging`, `DeleteDetector`, `DeleteFlowLogs`, `ScheduleKeyDeletion`, `UpdateAssumeRolePolicy` and any root use, with who, when and from where. They are treated as possible compromise until explained.
+- **Incident readiness score** out of 15, covering CloudTrail, log archive, data events, Flow Logs, GuardDuty and its plans, Security Hub, root, key age, IMDSv2, Backup Vault Lock, Budgets and anomaly detection, security contact, Security Incident Response, and Bedrock logging.
+- **Safe fix** for each finding: the first step that can be undone (deactivate a key, add a deny, restrict a security group).
+- Links to the AWS containment runbooks (`AWSSupport-ContainEC2Instance`, `AWSSupport-ContainS3Resource`, `AWSSupport-ContainIAMPrincipal`) for the customer to run. The scanner never runs them.
 
 ## Guardrails
 
@@ -130,7 +171,6 @@ Other variables: `STACK_NAME`, `MODEL_ID`, `BEDROCK_REGION`, `SCAN_REGIONS`, `VP
 
 ## Limits
 
-- Single account. For an AWS Organization, deploy in each account, or extend the task role to assume a read-only role in member accounts.
 - IAM simulation has no request context: tag, VPC and IP conditions are not evaluated. The report says so.
 - Out of scope: application code, OS hardening inside instances, data contents, penetration testing.
 

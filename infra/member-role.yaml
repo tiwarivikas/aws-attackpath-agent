@@ -102,6 +102,16 @@ Resources:
                   - access-analyzer:ListAnalyzers
                   - access-analyzer:ListFindings
                   - access-analyzer:GetFinding
+                  # attacker traces and incident readiness (read-only)
+                  - cloudtrail:LookupEvents
+                  - budgets:ViewBudget
+                  - ce:GetAnomalyMonitors
+                  - ce:GetAnomalySubscriptions
+                  - security-ir:List*
+                  - security-ir:Get*
+                  - backup:DescribeBackupVault
+                  - ec2:DescribeVpcBlockPublicAccessOptions
+                  - ec2:DescribeVpcBlockPublicAccessExclusions
         - PolicyName: deny-secret-reads
           PolicyDocument:
             Version: "2012-10-17"

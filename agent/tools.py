@@ -27,6 +27,8 @@ class State:
     native: list = []
     consolidated: list = []
     coverage: list = []
+    trail: list = []
+    trail_coverage: list = []
     session: boto3.Session
     home_region: str = "us-east-1"
     deadline: float = 0.0
@@ -157,6 +159,35 @@ def security_findings(source: str = "", severity: str = "", type_contains: str =
 
 
 @tool
+def cloudtrail_traces(category: str = "", event: str = "", principal_contains: str = "",
+                      region: str = "", offset: int = 0, limit: int = 40) -> str:
+    """CloudTrail management events from the last 90 days that attackers cause or leave behind.
+
+    Categories: logging_tampering, detection_tampering, kms_backup, persistence, privilege,
+    exfiltration, root_use. Call with no arguments for counts. Newest first.
+
+    Args:
+        category: one of the categories above.
+        event: exact event name, for example "StopLogging".
+        principal_contains: substring of the caller ARN.
+        region: AWS Region.
+        offset: start row for paging.
+        limit: rows to return, at most 100.
+    """
+    if not any([category, event, principal_contains, region]):
+        return _out({"total": len(S.trail),
+                     "by_category": Counter(e["category"] for e in S.trail),
+                     "by_event": Counter(e["event"] for e in S.trail).most_common(40),
+                     "lookup_gaps": [c for c in S.trail_coverage if c["status"] != "ok"]})
+    rows = [e for e in S.trail
+            if (not category or e["category"] == category)
+            and (not event or e["event"] == event)
+            and (not principal_contains or principal_contains.lower() in (e.get("principal") or "").lower())
+            and (not region or e["region"] == region)]
+    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+
+
+@tool
 def consolidated_resources(min_severity: str = "high", source: str = "", threat_only: bool = False,
                            multi_source_only: bool = False, resource_contains: str = "",
                            offset: int = 0, limit: int = 40) -> str:
@@ -250,7 +281,8 @@ def write_section(number: int, title: str, html: str) -> str:
 
 @tool
 def set_summary(critical: int, high: int, medium: int, low: int,
-                critical_paths: int, compromise_signs: bool, headline: str) -> str:
+                critical_paths: int, compromise_signs: bool, headline: str,
+                readiness_score: int = -1) -> str:
     """Set the counts and one-line headline used in the email and report header.
 
     Args:
@@ -261,9 +293,11 @@ def set_summary(critical: int, high: int, medium: int, low: int,
         critical_paths: count of Critical attack paths.
         compromise_signs: true if there are signs of an existing compromise.
         headline: one plain sentence on overall exposure.
+        readiness_score: incident readiness items passed, out of 15 (-1 if not scored).
     """
     S.summary = {"critical": critical, "high": high, "medium": medium, "low": low,
                  "critical_paths": critical_paths, "compromise_signs": compromise_signs,
+                 "readiness_score": readiness_score,
                  "headline": guard.redact(headline)[:300]}
     return _out({"ok": True})
 
@@ -282,6 +316,6 @@ def record_learning(text: str) -> str:
     return _out({"recorded": len(S.learnings)})
 
 
-ALL = [time_left, findings_summary, query_findings, security_findings, consolidated_resources,
+ALL = [time_left, findings_summary, query_findings, security_findings, consolidated_resources, cloudtrail_traces,
        iam_simulation_results, aws_read,
        save_evidence, write_section, set_summary, record_learning]

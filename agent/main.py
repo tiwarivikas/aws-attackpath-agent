@@ -16,7 +16,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from agent import guard, inventory, native_findings, prompt_loader, prowler_runner, report, tools
+from agent import guard, inventory, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -81,6 +81,7 @@ def task_message() -> str:
     fails = sum(1 for x in tools.S.findings if x["status"] == "FAIL")
     bad = [r["service"] for r in R.prowler_results if r["status"] != "ok"]
     return f"""Run the assessment now. You are running unattended: nobody will answer questions.
+{"This scan is part of an Organization scan run from the hub account " + os.environ.get("HUB_ACCOUNT", "") + "." if TARGET else ""}
 Use the defaults from the prompt wherever it says "ask me".
 
 Target (already confirmed by the customer at setup): account {f['account_id']} {f.get('alias') or ''}
@@ -90,6 +91,8 @@ Prowler is done: {len(R.prowler_results)} services, {fails} failed checks. Servi
 IAM simulation is done for {len(tools.S.iam_sim)} principals.
 AWS security services: {len(tools.S.native)} active findings ({dict(Counter(f['source'] for f in tools.S.native))}).
 Sources that failed or are off: {[f"{c['source']}@{c['region']}" for c in tools.S.coverage if c['status'] != 'ok'][:30] or 'none'}.
+CloudTrail traces (last 90 days, tampering, KMS/backup, persistence, root use): {len(tools.S.trail)} events
+({dict(Counter(e['category'] for e in tools.S.trail))}).
 Consolidated by resource: {len(tools.S.consolidated)} resources, {sum(1 for r in tools.S.consolidated if len(r['sources']) > 1)} flagged by 2+ sources.
 Time budget: {round((tools.S.deadline - time.time()) / 60)} minutes. Call time_left() now and then.
 
@@ -135,6 +138,7 @@ def upload_and_notify() -> None:
         "",
         f"Critical: {s.get('critical', '-')}  High: {s.get('high', '-')}  Medium: {s.get('medium', '-')}  "
         f"Low: {s.get('low', '-')}  Critical attack paths: {s.get('critical_paths', '-')}",
+        f"Incident readiness: {str(s['readiness_score']) + '/15' if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else '-'}",
         f"Signs of existing compromise: {'YES - read section 2 first' if s.get('compromise_signs') else 'none found'}",
         s.get("headline", ""),
         "",
@@ -195,9 +199,10 @@ def main() -> int:
 
         # Prowler, IAM simulation and the AWS security services run side by side.
         prowler_budget = int(MAX_MIN * 60 * 0.45)
-        with ThreadPoolExecutor(3) as pool:
+        with ThreadPoolExecutor(4) as pool:
             sim = pool.submit(inventory.iam_simulation, sess, STACK, R.facts["account_id"])
             nat = pool.submit(native_findings.collect, sess, R.facts["regions"])
+            trl = pool.submit(trail_events.collect, sess, R.facts["regions"])
             pr = pool.submit(prowler_runner.run_all, R.facts["regions"], tools.S.work / "prowler",
                              4, min(600, prowler_budget), min(1500, prowler_budget), role_arn, EXTERNAL_ID)
             try:
@@ -211,12 +216,18 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001
                 log.exception("security service findings failed")
                 R.error = (R.error + f"; security services: {e}").strip("; ")
+            try:
+                tools.S.trail, tools.S.trail_coverage = trl.result()
+            except Exception as e:  # noqa: BLE001
+                log.exception("cloudtrail lookup failed")
+                R.error = (R.error + f"; cloudtrail lookup: {e}").strip("; ")
         (tools.S.work / "iam_simulation.json").write_text(json.dumps(tools.S.iam_sim, indent=1, default=str))
         tools.S.findings = prowler_runner.load_findings(tools.S.work / "prowler")
         tools.S.consolidated = native_findings.consolidate(tools.S.native, tools.S.findings)
         for name, data in (("security_services_findings.json", tools.S.native),
                            ("security_services_coverage.json", tools.S.coverage),
-                           ("consolidated_by_resource.json", tools.S.consolidated)):
+                           ("consolidated_by_resource.json", tools.S.consolidated),
+                           ("cloudtrail_traces.json", tools.S.trail)):
             (tools.S.work / name).write_text(json.dumps(data, indent=1, default=str))
         log.info("prowler findings=%d service findings=%d resources=%d principals simulated=%d",
                  len(tools.S.findings), len(tools.S.native), len(tools.S.consolidated), len(tools.S.iam_sim))

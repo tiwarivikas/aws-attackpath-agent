@@ -113,6 +113,7 @@ def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region
         link = (f"https://s3.console.aws.amazon.com/s3/buckets/{bucket}?prefix=reports/{aid}/{run_id}/&region={region}")
         rows += (f"<tr><td><code>{e(aid)}</code></td><td>{e(a.get('name', ''))}</td><td>{e(s.get('status', 'NO REPORT'))}</td>"
                  + "".join(f"<td>{s.get(k, '')}</td>" for k in ("critical_paths", "critical", "high", "medium", "low"))
+                 + f"<td>{(str(s['readiness_score']) + '/15') if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else ''}</td>"
                  + f"<td>{'YES' if s.get('compromise_signs') else ''}</td><td>{e(s.get('headline', ''))}</td>"
                  f"<td><a href='{e(link)}'>report</a></td></tr>")
     prow = "".join(
@@ -140,7 +141,7 @@ def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region
 {"<p class='sev critical'>Signs of an existing compromise in " + str(len(threats)) + " account(s). Read those reports first.</p>" if threats else ""}
 <h2>Summary</h2>{story or "<p><i>No narrative in this run.</i></p>"}
 <h2>Accounts</h2><table><tr><th>Account</th><th>Name</th><th>Status</th><th>Critical paths</th><th>Critical</th><th>High</th>
-<th>Medium</th><th>Low</th><th>Compromise</th><th>Headline</th><th></th></tr>{rows}</table>
+<th>Medium</th><th>Low</th><th>Readiness</th><th>Compromise</th><th>Headline</th><th></th></tr>{rows}</table>
 <h2>Cross-account attack paths</h2>
 <p>Roles that another account can assume. Risk is higher when the role is privileged and the trusted account is outside the Organization,
 has critical paths, or shows signs of compromise.</p>

@@ -124,7 +124,8 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
 <tr><td>Prompt version</td><td>{prompt_line}</td></tr>
 <tr><td>Run status</td><td>{e(status)}</td></tr>
 </table>
-<div class="cards">{cards}<div class='card'>Critical paths<b>{s.get('critical_paths', '–')}</b></div></div>
+<div class="cards">{cards}<div class='card'>Critical paths<b>{s.get('critical_paths', '–')}</b></div>
+<div class='card'>Incident readiness<b>{(str(s['readiness_score']) + '/15') if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else '–'}</b></div></div>
 <p><b>{e(s.get('headline', ''))}</b></p>
 {"<p class='sev critical'>Signs of an existing compromise were found. See section 2.</p>" if s.get('compromise_signs') else ""}
 """

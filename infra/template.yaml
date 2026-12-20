@@ -358,6 +358,16 @@ Resources:
                   - access-analyzer:ListAnalyzers
                   - access-analyzer:ListFindings
                   - access-analyzer:GetFinding
+                  # attacker traces and incident readiness (read-only)
+                  - cloudtrail:LookupEvents
+                  - budgets:ViewBudget
+                  - ce:GetAnomalyMonitors
+                  - ce:GetAnomalySubscriptions
+                  - security-ir:List*
+                  - security-ir:Get*
+                  - backup:DescribeBackupVault
+                  - ec2:DescribeVpcBlockPublicAccessOptions
+                  - ec2:DescribeVpcBlockPublicAccessExclusions
         - PolicyName: deny-secret-reads
           PolicyDocument:
             Version: "2012-10-17"
@@ -462,6 +472,7 @@ Resources:
             - { Name: PROMPT_REF, Value: !Ref PromptRef }
             - { Name: STACK_NAME, Value: !Ref AWS::StackName }
             - { Name: MEMBER_ROLE_NAME, Value: !Ref MemberRoleName }
+            - { Name: HUB_ACCOUNT, Value: !Ref AWS::AccountId }
             - { Name: EXTERNAL_ID, Value: !Ref ExternalId }
 
   # ---------- schedule ----------
