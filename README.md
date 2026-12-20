@@ -134,6 +134,10 @@ The first scan starts as soon as `./deploy.sh` finishes, even when a schedule is
 
 Without the repo, copy the `RunNowCommand` output of the stack (CloudFormation console → stack `attackpath-agent` → Outputs) into CloudShell.
 
+## Watch CPU and memory of a scan
+
+Container Insights with enhanced observability is on for the scan cluster, so the ECS console shows CPU, memory, network and disk for each scan task (ECS → Clusters → the cluster → Tasks → the task → Metrics, or CloudWatch → Container Insights). It covers tasks started after it was turned on. It adds a few cents per scan; set the stack parameter `ContainerInsights=disabled` to turn it off.
+
 ## Run it again or change it
 
 Run `./deploy.sh` again. It finds the existing stack and offers to:

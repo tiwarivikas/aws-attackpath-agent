@@ -68,6 +68,13 @@ Parameters:
   ReportRetentionDays:
     Type: Number
     Default: 90
+  ContainerInsights:
+    Type: String
+    AllowedValues: [enhanced, enabled, disabled]
+    Default: enhanced
+    Description: >-
+      CPU, memory, network and disk charts per scan task in CloudWatch. "enhanced" adds
+      task-level metrics; costs a few cents per scan; "disabled" turns it off.
   TaskCpu:
     Type: String
     Default: "2048"
@@ -255,7 +262,7 @@ Resources:
   Cluster:
     Type: AWS::ECS::Cluster
     Properties:
-      ClusterSettings: [{ Name: containerInsights, Value: disabled }]
+      ClusterSettings: [{ Name: containerInsights, Value: !Ref ContainerInsights }]
 
   SecurityGroup:
     Type: AWS::EC2::SecurityGroup
