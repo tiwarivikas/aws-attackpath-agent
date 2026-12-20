@@ -10,9 +10,11 @@ The output is one self-contained HTML report in your S3 bucket, plus an email wh
 > 1. **Sign in** to the AWS console of the account to scan, with an admin role (needed once, to create the stack). Pick the Region, for example Asia Pacific (Mumbai).
 > 2. **Open AWS CloudShell** (the `>_` icon at the top of the console) and run:
 >    ```bash
->    git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
+>    git clone https://github.com/tiwarivikas/aws-attackpath-agent 2>/dev/null || git -C aws-attackpath-agent pull --ff-only; cd aws-attackpath-agent && ./deploy.sh
 >    ```
 > 3. **Answer the questions:** confirm the account, your email, how often to scan (once, daily, weekly, monthly), where Bedrock may process the data (Global, or In-Region only), which AI model to use, and whether to get prompt updates from GitHub.
+> The same command works the second time: it updates the folder instead of cloning again.
+>
 > 4. **Confirm the email.** AWS sends "AWS Notification - Subscription Confirmation" to your address. Click **Confirm subscription**, or no report email will arrive. Check spam too. The script waits for this click and tells you when it is done.
 > 5. **Close CloudShell.** The first scan has already started. It takes 1 to 4 hours and stops by itself.
 > 6. **Open the report** from the link in the email (sign in to the AWS console first). Each later scan also shows what changed, and `dashboard.html` shows the trend.
@@ -29,7 +31,7 @@ The output is one self-contained HTML report in your S3 bucket, plus an email wh
 Open **AWS CloudShell** in the account and Region you want to assess, then run:
 
 ```bash
-git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
+git clone https://github.com/tiwarivikas/aws-attackpath-agent 2>/dev/null || git -C aws-attackpath-agent pull --ff-only; cd aws-attackpath-agent && ./deploy.sh
 ```
 
 The script asks for:

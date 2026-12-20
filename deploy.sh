@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AWS Attack Path Agent: one-command setup from AWS CloudShell.
 #
-#   git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
+#   git clone https://github.com/tiwarivikas/aws-attackpath-agent 2>/dev/null || git -C aws-attackpath-agent pull --ff-only; cd aws-attackpath-agent && ./deploy.sh
 #
 # What it does, in this account only:
 #   1. Asks a few questions (email, schedule, prompt updates).
@@ -108,6 +108,12 @@ if [[ "$ORIGIN" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
   GH_REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
   GH_REF=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)
   [ "$GH_REF" = HEAD ] && GH_REF=main
+fi
+if git fetch -q origin 2>/dev/null; then
+  BEHIND=$(git rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)
+  if [ "${BEHIND:-0}" -gt 0 ]; then
+    warn "this folder is $BEHIND change(s) behind GitHub. Get them with: git pull --ff-only, then run ./deploy.sh again"
+  fi
 fi
 SRC_SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo local)
 [ -n "$(git status --porcelain 2>/dev/null || true)" ] && SRC_SHA="${SRC_SHA}-modified"
