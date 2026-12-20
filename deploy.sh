@@ -320,6 +320,8 @@ scope = sys.argv[1]
 rows = []
 for pid in (l.strip() for l in sys.stdin):
     m = re.match(r"^([a-z]+)\.anthropic\.claude-(opus|sonnet)-(\d+)(?:-(\d+))?(?:-\d{8})?(?:-v\d+(?::\d+)?)?$", pid)
+    e = re.match(r"^([a-z]+)\.amazon\.(ergo)-(\d+)\.(\d+)$", pid)
+    m = m or e
     if not m:
         continue
     geo, family, major, minor = m.group(1), m.group(2), int(m.group(3)), int(m.group(4) or 0)
@@ -327,10 +329,10 @@ for pid in (l.strip() for l in sys.stdin):
         minor = 0
     if (scope == "global") != (geo == "global"):
         continue
-    rows.append(((family == "opus"), major, minor, pid))
-shown = {True: 0, False: 0}
-for r in sorted(rows, reverse=True):  # newest 3 Opus, then newest 2 Sonnet
-    if shown[r[0]] < (3 if r[0] else 2):
+    rows.append(({"opus": 2, "sonnet": 1, "ergo": 0}[family], major, minor, pid))
+shown = {2: 0, 1: 0, 0: 0}
+for r in sorted(rows, reverse=True):  # newest Opus, Sonnet, then Ergo (older ones are fallbacks)
+    if shown[r[0]] < (3 if r[0] == 2 else 2):
         shown[r[0]] += 1
         print(r[3])
 ' "$INFERENCE_SCOPE")
@@ -340,7 +342,7 @@ for r in sorted(rows, reverse=True):  # newest 3 Opus, then newest 2 Sonnet
   # Show only the newest model of each family: an older Opus or Sonnet is never cheaper
   # or better than the newest one. Older ones are kept as silent fallbacks if the newest
   # one does not answer in this account.
-  family() { case "$1" in *opus*) echo opus ;; *) echo sonnet ;; esac; }
+  family() { case "$1" in *opus*) echo opus ;; *ergo*) echo ergo ;; *) echo sonnet ;; esac; }
   SHOWN=(); LABELS=()
   for c in "${CANDIDATES[@]}"; do
     f=$(family "$c")
@@ -355,7 +357,11 @@ mid, first, dim, n, g = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4
 m = re.search(r"claude-(opus|sonnet)-(\d+)(?:-(\d))?(?!\d)", mid)
 ver = (m.group(2) + ("." + m.group(3) if m.group(3) else "")) if m else ""
 name = ("Claude " + m.group(1).title() + " " + ver) if m else mid
-what = "deepest analysis" if "opus" in mid else "faster, about half the cost"
+eg = re.search(r"amazon\.ergo-(\d+\.\d+)", mid)
+if eg:
+    name = "Amazon Ergo " + eg.group(1)
+what = ("deepest analysis" if "opus" in mid else
+        "fastest, lowest cost; open weights" if "ergo" in mid else "faster, about half the cost")
 price = f"${pi:g} in / ${po:g} out per 1M tokens" if pi else "price unknown"
 star = f"{g}★ recommended{n}  " if first else ""
 print(f"{name:<18} {star}{dim}{what} · {price}{n}")

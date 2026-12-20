@@ -16,6 +16,7 @@ BEDROCK = [
     ("opus-4", (5.0, 25.0, 0.50, 6.25)),
     ("sonnet-5", (2.0, 10.0, 0.10, 2.5)),
     ("sonnet-4", (3.0, 15.0, 0.30, 3.75)),
+    ("ergo-1", (1.0, 3.0, 0.03, 1.0)),  # cache write assumed at input price
 ]
 PRICE_DATE = "2026-12-20"
 # Fargate Linux x86, USD per vCPU-hour and per GB-hour.
