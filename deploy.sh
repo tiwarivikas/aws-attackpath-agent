@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AWS Attack Path Agent: one-command setup from AWS CloudShell.
 #
-#   git clone https://github.com/<owner>/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
+#   git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
 #
 # What it does, in this account only:
 #   1. Asks a few questions (email, schedule, prompt updates).

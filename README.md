@@ -9,7 +9,7 @@ The output is one self-contained HTML report in your S3 bucket, plus an email wh
 Open **AWS CloudShell** in the account and Region you want to assess, then run:
 
 ```bash
-git clone https://github.com/<owner>/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
+git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
 ```
 
 The script asks for:
