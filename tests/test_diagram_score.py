@@ -45,5 +45,5 @@ def test_score_formula():
 def test_report_has_score_on_top_and_map_in_section_3():
     page = report.build({"account_id": "1"}, {3: {"title": "Critical attack paths", "html": "<p>t</p>"}},
                         {"readiness_score": 9, "critical": 1, "high": 2}, [], [], [], [], {}, "COMPLETED", PATHS)
-    assert page.index("Security Readiness Score") < page.index("<h2>2.")
-    assert page.index("Attack path map") > page.index("<h2>3.")
+    assert page.index("Security Readiness Score") < page.index("<h2 id='s2'>")
+    assert page.index("Attack path map") > page.index("<h2 id='s3'>")

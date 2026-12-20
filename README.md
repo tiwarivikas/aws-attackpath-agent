@@ -128,6 +128,8 @@ Each run writes to `s3://<bucket>/reports/<account>/<run-id>/`:
 | `cloudtrail_traces.json` | Tampering, deletion, persistence and root-use events from the last 90 days |
 | `evidence/*.json` | Evidence the agent saved for findings |
 | `prowler/<service>/*` | Raw Prowler CSV and OCSF JSON |
+| `changes.json`, `findings_index.json`, `env_snapshot.json` | Comparison with the last scan, and snapshots the next scan compares with |
+| `../dashboard.html` | Trends across every scan of the account |
 | `learnings.md` | The agent's suggestions for improving the prompt |
 
 ## The report
@@ -136,6 +138,21 @@ Each run writes to `s3://<bucket>/reports/<account>/<run-id>/`:
 
 - **Security Readiness Score (0-100, grade A-F)** at the top: how ready the account is for a future attack. It is computed in code, so the same results always give the same score, and the breakdown is shown: readiness checklist (40), attack paths (35, minus 12 per critical and 4 per high path), findings (15), no active threats (10). The Organization report shows the average and the weakest account.
 - **Attack path map** in section 3: every public way in, from the internet through entry point, foothold, identity and what it can reach, to how data could leave. Lines are colored by severity. Resources shared by several paths are drawn once and listed as **choke points**: fixing one cuts every path through it.
+
+### Changes since the last scan, and trends
+
+Every scan compares itself with the previous scan of the same account, so a customer can follow progress without help.
+
+- **At the top:** "Improved / About the same / Worse since the scan of <date>", the score change, findings fixed and new.
+- **Section 2b:** score and each of its parts before and after, findings fixed, new and got worse, attack paths closed and opened, and environment changes (Regions, internet entry points, privileged identities, outside trusts, security services off). The agent adds a short analysis of why the score moved and what to do next.
+- **Trends dashboard:** `reports/<account>/dashboard.html` is rebuilt after every scan, with charts of the score, critical paths, critical and high findings, and the readiness checklist, plus a row per scan. In Organization mode, `org-reports/dashboard.html` shows the average score and every account's score over the last 8 scans, weakest first.
+- **How to read this report:** a plain-language guide at the end of every report.
+
+The comparison uses small JSON snapshots saved with each run (`findings_index.json`, `env_snapshot.json`, `attack_paths.json`, `changes.json`), not the old HTML. Reports from before this feature give a score comparison only.
+
+![Changes since the last scan](docs/sample-changes.png)
+
+![Trends dashboard](docs/sample-dashboard.png)
 
 ## What the report adds for incident response
 

@@ -30,6 +30,9 @@ class State:
     trail: list = []
     trail_coverage: list = []
     paths: list = []
+    prev: dict | None = None
+    findex: list = []
+    run_id: str = ""
     session: boto3.Session
     home_region: str = "us-east-1"
     deadline: float = 0.0
@@ -272,7 +275,8 @@ def write_section(number: int, title: str, html: str) -> str:
     Section 1 (header) and 9 (full baseline) are generated for you; skip them.
 
     Args:
-        number: section number from the report outline (2-8, 10, 11).
+        number: section number from the report outline (2-8, 10, 11), or 12 for "Changes since the
+            last scan" (shown right after the executive summary).
         title: section title.
         html: section body.
     """
@@ -317,6 +321,20 @@ def add_attack_path(path_id: int, severity: str, title: str, hops: list[dict]) -
 
 
 @tool
+def changes_since_last_scan() -> str:
+    """Compare this scan with the previous scan of the same account: score and its parts,
+    finding counts, findings fixed / new / got worse, attack paths opened or closed, and
+    environment changes (Regions, entry points, privileged identities, external trusts,
+    security services off). Call it after add_attack_path and set_summary, so the score and
+    paths are final, then write section 12.
+    """
+    from agent import history
+    cur = {"run_id": S.run_id, "summary": S.summary, "findings": S.findex, "paths": S.paths,
+           "env": history.env_snapshot({"regions": getattr(S, "regions", [])}, S.iam_sim, S.coverage, S.paths)}
+    return _out(history.brief(history.compare(S.prev, cur)))
+
+
+@tool
 def set_summary(critical: int, high: int, medium: int, low: int,
                 critical_paths: int, compromise_signs: bool, headline: str,
                 readiness_score: int = -1) -> str:
@@ -354,6 +372,6 @@ def record_learning(text: str) -> str:
 
 
 ALL = [time_left, findings_summary, query_findings, security_findings, consolidated_resources, cloudtrail_traces,
-       add_attack_path,
+       add_attack_path, changes_since_last_scan,
        iam_simulation_results, aws_read,
        save_evidence, write_section, set_summary, record_learning]

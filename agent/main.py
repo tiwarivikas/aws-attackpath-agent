@@ -16,7 +16,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from agent import guard, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
+from agent import guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -94,6 +94,7 @@ Sources that failed or are off: {[f"{c['source']}@{c['region']}" for c in tools.
 CloudTrail traces (last 90 days, tampering, KMS/backup, persistence, root use): {len(tools.S.trail)} events
 ({dict(Counter(e['category'] for e in tools.S.trail))}).
 Consolidated by resource: {len(tools.S.consolidated)} resources, {sum(1 for r in tools.S.consolidated if len(r['sources']) > 1)} flagged by 2+ sources.
+Previous scan of this account: {(tools.S.prev or {}).get('run_id') or 'none (first scan)'}.
 Time budget: {round((tools.S.deadline - time.time()) / 60)} minutes. Call time_left() now and then.
 
 Start with security_findings(source="guardduty") for active threats, then findings_summary(),
@@ -110,15 +111,32 @@ def upload_and_notify() -> None:
     prefix = f"reports/{acct}/{R.run_id}/"
     run_dir = WORK / R.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    changes = {}
+    try:
+        sc0 = score.compute(tools.S.summary, tools.S.paths)
+        env = history.env_snapshot(R.facts, tools.S.iam_sim, tools.S.coverage, tools.S.paths)
+        cur = {"run_id": R.run_id, "summary": {**tools.S.summary, "security_readiness": sc0["score"]},
+               "findings": tools.S.findex, "env": env, "paths": tools.S.paths}
+        changes = history.compare(tools.S.prev, cur)
+        (run_dir / "findings_index.json").write_text(json.dumps(tools.S.findex, indent=0))
+        (run_dir / "env_snapshot.json").write_text(json.dumps(env, indent=1))
+        (run_dir / "changes.json").write_text(json.dumps(changes, indent=1, default=str))
+    except Exception:  # noqa: BLE001
+        log.exception("comparison failed")
+    change_sum = {} if not changes or changes.get("first_scan") else {
+        "previous_run": changes["previous_run"], "score_delta": changes["score"]["delta"],
+        "verdict": changes["verdict"]["word"],
+        "fixed": len((changes.get("findings") or {}).get("fixed", [])),
+        "new": len((changes.get("findings") or {}).get("new", []))}
     try:
         page = report.build(R.facts, tools.S.sections, tools.S.summary, tools.S.findings,
                             R.prowler_results, tools.S.native, tools.S.coverage, R.prompt_meta,
-                            R.status + (f": {R.error}" if R.error else ""), tools.S.paths)
+                            R.status + (f": {R.error}" if R.error else ""), tools.S.paths, changes)
         (run_dir / "attack_paths.json").write_text(json.dumps(tools.S.paths, indent=1))
         (run_dir / "report.html").write_text(guard.redact(page))
         sc = score.compute(tools.S.summary, tools.S.paths)
         (run_dir / "summary.json").write_text(json.dumps(
-            {**tools.S.summary, "security_readiness": sc["score"], "grade": sc["grade"], "score_parts": sc["parts"], "status": R.status, "error": R.error, "facts": R.facts,
+            {**tools.S.summary, "security_readiness": sc["score"], "grade": sc["grade"], "score_parts": sc["parts"], "changes": change_sum, "status": R.status, "error": R.error, "facts": R.facts,
              "prompt": R.prompt_meta, "minutes": round((time.time() - R.started) / 60)}, indent=2, default=str))
         if tools.S.learnings:
             (run_dir / "learnings.md").write_text(
@@ -129,6 +147,12 @@ def upload_and_notify() -> None:
                 body = guard.redact(p.read_text(errors="replace"))
                 s3.put_object(Bucket=BUCKET, Key=prefix + str(p.relative_to(run_dir)), Body=body.encode(),
                               ServerSideEncryption="aws:kms")
+        # Trends across every scan of this account, rebuilt each run.
+        dash = history.render_dashboard(acct, R.facts.get("alias", ""),
+                                        history.load_all_summaries(s3, BUCKET, acct), BUCKET, REGION)
+        if dash:
+            s3.put_object(Bucket=BUCKET, Key=f"reports/{acct}/dashboard.html", Body=guard.redact(dash).encode(),
+                          ServerSideEncryption="aws:kms", ContentType="text/html")
     except Exception as e:  # noqa: BLE001
         log.exception("upload failed")
         R.error = (R.error + f"; upload failed: {e}").strip("; ")
@@ -140,7 +164,9 @@ def upload_and_notify() -> None:
         f"Account: {acct} {R.facts.get('alias', '')}",
         f"Run: {R.run_id}  ({round((time.time() - R.started) / 60)} min)",
         "",
-        f"Security Readiness Score: {sc['score']}/100 ({sc['grade']}, {sc['label']})",
+        f"Security Readiness Score: {sc['score']}/100 ({sc['grade']}, {sc['label']})"
+        + (f"  {'+' if change_sum['score_delta'] >= 0 else ''}{change_sum['score_delta']} since last scan: "
+           f"{change_sum['verdict']} ({change_sum['fixed']} fixed, {change_sum['new']} new)" if change_sum else "  (first scan)"),
         f"Critical: {s.get('critical', '-')}  High: {s.get('high', '-')}  Medium: {s.get('medium', '-')}  "
         f"Low: {s.get('low', '-')}  Critical attack paths: {s.get('critical_paths', '-')}",
         f"Incident readiness: {str(s['readiness_score']) + '/15' if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else '-'}",
@@ -149,6 +175,7 @@ def upload_and_notify() -> None:
         "",
         f"Report: s3://{BUCKET}/{prefix}report.html",
         f"Open in console (sign in first): {console}",
+        f"Trends dashboard: s3://{BUCKET}/reports/{acct}/dashboard.html",
         f"Prompt used: {R.prompt_meta.get('source')} {R.prompt_meta.get('url') or R.prompt_meta.get('sha', '')}",
     ]
     if tools.S.learnings:
@@ -235,6 +262,14 @@ def main() -> int:
                            ("consolidated_by_resource.json", tools.S.consolidated),
                            ("cloudtrail_traces.json", tools.S.trail)):
             (tools.S.work / name).write_text(json.dumps(data, indent=1, default=str))
+        tools.S.findex = history.findings_index(tools.S.findings, tools.S.native)
+        tools.S.regions = R.facts["regions"]
+        tools.S.run_id = R.run_id
+        try:
+            tools.S.prev = history.load_previous(hub.client("s3"), BUCKET, R.facts["account_id"], R.run_id)
+            log.info("previous scan: %s", (tools.S.prev or {}).get("run_id", "none"))
+        except Exception:  # noqa: BLE001
+            log.exception("could not read the previous scan")
         log.info("prowler findings=%d service findings=%d resources=%d principals simulated=%d",
                  len(tools.S.findings), len(tools.S.native), len(tools.S.consolidated), len(tools.S.iam_sim))
 

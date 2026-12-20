@@ -2,14 +2,37 @@
 import html
 from collections import defaultdict
 
-from agent import diagram, score
+from agent import diagram, history, score
 
 OUTLINE = {
-    1: "Header", 2: "Executive summary", 3: "Critical attack paths", 4: "Key findings",
+    1: "Header", 2: "Executive summary", 12: "Changes since the last scan", 3: "Critical attack paths", 4: "Key findings",
     5: "Broad permissions", 6: "Internet-facing endpoints", 7: "Data stores and external access",
     8: "Detection and logging coverage", 9: "Full baseline results", 10: "Remediation plan",
-    11: "Method and limits",
+    11: "Method and limits", 13: "How to read this report",
 }
+
+LABEL = {12: "2b", 13: "12"}  # display numbers; the agent writes sections by their key
+
+READ_ME = """
+<p>This report was made by a read-only scan. It looked at settings and permissions only. Nothing in the account was changed.</p>
+<table>
+<tr><th>Part</th><th>What it tells you</th></tr>
+<tr><td>Security Readiness Score</td><td>0-100: how ready the account is for a future attack. 40 points for the incident readiness
+checklist, 35 for attack paths, 15 for findings, 10 for no active threats. Same formula on every scan, so it can be compared over time.
+Grades: A 85+, B 70+, C 55+, D 40+, F below 40.</td></tr>
+<tr><td>Changes since the last scan</td><td>What was fixed, what is new, and whether the score went up or down, compared with the previous scan.</td></tr>
+<tr><td>Attack path map</td><td>Each line is one way in from the internet: entry point → the server or function an attacker lands on →
+the role it can use → what that role reaches → how data could leave. Red is critical, orange high, yellow medium, grey safe.
+Boxes on many lines are choke points: one fix cuts every line through them.</td></tr>
+<tr><td>Severity</td><td><b>Critical</b>: reachable from the internet and leads to admin, other workloads or sensitive data, or a secret is exposed.
+<b>High</b>: one missing control away from critical. <b>Medium</b>: makes an attack easier or harder to investigate. <b>Low</b>: hygiene.</td></tr>
+<tr><td>Safe fix</td><td>The first step that can be undone, such as turning off a key instead of deleting it.</td></tr>
+<tr><td>Sources</td><td>Prowler (open-source checks), GuardDuty (threats), Security Hub (controls), Inspector (software flaws),
+IAM Access Analyzer (outside access), CloudTrail (who did what), and IAM policy simulation.</td></tr>
+<tr><td>Trends dashboard</td><td><code>dashboard.html</code> in the account's report folder shows every scan over time.</td></tr>
+</table>
+<p>Findings were checked with direct API calls before they were reported. See section 11 for what was not covered.</p>
+"""
 
 CSS = """
 body{font:14px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1b1f24;margin:0;background:#f6f7f9}
@@ -25,7 +48,7 @@ code{background:#f1f3f5;padding:1px 4px;border-radius:3px;font-size:12px;word-br
 pre{background:#f1f3f5;padding:8px;overflow:auto;font-size:12px}
 .sev{font-weight:700;padding:1px 6px;border-radius:3px;color:#fff}
 .critical{background:#7d0016}.high{background:#c4370c}.medium{background:#b88200}.low{background:#4a6a8a}
-.informational{background:#888}
+.informational,.info{background:#888}
 .cards{display:flex;gap:12px;flex-wrap:wrap}.card{border:1px solid #d5d9de;border-radius:6px;padding:10px 16px;min-width:110px}
 .card b{display:block;font-size:24px}
 details{margin:4px 0}summary{cursor:pointer}
@@ -104,8 +127,20 @@ def _prowler_status(results: list[dict]) -> str:
     return f"<h3>Scanner run</h3><p>Prowler: {ok} of {len(results)} services finished.</p>{table}"
 
 
+def _change_badge(ch: dict | None) -> str:
+    if not ch or ch.get("first_scan"):
+        return "<p style='color:#5f6b7a'>First scan of this account. Later scans will show the trend.</p>"
+    v, s = ch["verdict"], ch["score"]
+    f = ch.get("findings") or {}
+    return (f"<p style='font-size:15px'><b style='color:{v['color']}'>{html.escape(v['word'])}</b> since the scan of "
+            f"{html.escape(str(ch['previous_date']))}: score {s['before']} → {s['after']} "
+            f"({'+' if s['delta'] >= 0 else ''}{s['delta']}), {len(f.get('fixed', []))} findings fixed, "
+            f"{len(f.get('new', []))} new. <a href='#s12'>See what changed</a>.</p>")
+
+
 def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
-          prowler_results: list[dict], native: list[dict], coverage: list[dict], prompt_meta: dict, status: str, paths: list[dict] | None = None) -> str:
+          prowler_results: list[dict], native: list[dict], coverage: list[dict], prompt_meta: dict, status: str, paths: list[dict] | None = None,
+          changes: dict | None = None) -> str:
     e = html.escape
     s = summary or {}
     cards = "".join(f"<div class='card'><span class='sev {k}'>{k}</span><b>{s.get(k, '–')}</b></div>"
@@ -119,6 +154,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
 <p><span class="conf">CONFIDENTIAL</span> &nbsp; read-only scan</p>
 <h1>AWS attack path assessment: {e(facts.get('account_id', ''))} {('(' + e(facts['alias']) + ')') if facts.get('alias') else ''}</h1>
 {score.render(score.compute(summary, paths or []))}
+{_change_badge(changes)}
 <table class="meta">
 <tr><td>Date</td><td>{e(facts.get('date', ''))}</td></tr>
 <tr><td>Identity used</td><td><code>{e(facts.get('identity_arn', ''))}</code></td></tr>
@@ -137,7 +173,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
         if n == 1:
             continue
         if n == 9:
-            body.append(f"<h2>9. {title}</h2>{_services(native, coverage)}<h3>Prowler</h3>{_baseline(findings)}")
+            body.append(f"<h2>{LABEL.get(9, 9)}. {title}</h2>{_services(native, coverage)}<h3>Prowler</h3>{_baseline(findings)}")
             continue
         sec = sections.get(n)
         inner = sec["html"] if sec else "<p><i>Not completed in this run.</i></p>"
@@ -145,7 +181,11 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
             inner += _prowler_status(prowler_results)
         if n == 3:
             inner = diagram.render(paths or []) + inner
-        body.append(f"<h2>{n}. {e(sec['title'] if sec else title)}</h2>{inner}")
+        if n == 12:
+            inner = history.render_changes(changes or {"first_scan": True}) + (inner if sec else "")
+        if n == 13:
+            inner = READ_ME
+        body.append(f"<h2 id='s{n}'>{LABEL.get(n, n)}. {e(sec['title'] if sec else title)}</h2>{inner}")
     csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\"><title>CONFIDENTIAL – AWS attack path "

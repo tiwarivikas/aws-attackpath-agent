@@ -170,6 +170,50 @@ has critical paths, or shows signs of compromise.</p>
 </main></body></html>"""
 
 
+def org_dashboard(runs: list[dict], bucket: str, region: str) -> str:
+    """runs: [{"run_id", "accounts": {id: summary}}] oldest first."""
+    from agent import history, score
+    from agent.report import CSS
+    e = html.escape
+    if not runs:
+        return ""
+    def avg(r):
+        v = [s.get("security_readiness") for s in r["accounts"].values() if isinstance(s.get("security_readiness"), int)]
+        return round(sum(v) / len(v)) if v else None
+    lab = lambda r: r["run_id"][:8]
+    charts = (history._chart([(lab(r), avg(r)) for r in runs], "#232f3e", 100, "Average Security Readiness Score")
+              + history._chart([(lab(r), sum((s.get("critical_paths") or 0) for s in r["accounts"].values())) for r in runs],
+                               "#b00020", max([sum((s.get("critical_paths") or 0) for s in r["accounts"].values()) for r in runs] + [1]),
+                               "Critical attack paths, all accounts"))
+    ids = sorted({a for r in runs for a in r["accounts"]})
+    head = "".join(f"<th>{e(lab(r))}</th>" for r in runs[-8:])
+    rows = ""
+    for aid in sorted(ids, key=lambda a: (runs[-1]["accounts"].get(a) or {}).get("security_readiness", 101)):
+        cells = ""
+        prev = None
+        for r in runs[-8:]:
+            v = (r["accounts"].get(aid) or {}).get("security_readiness")
+            g = next((x for x in score.GRADES if isinstance(v, int) and v >= x[0]), None)
+            arrow = "" if prev is None or v is None else history._arrow(prev, v)
+            cells += f"<td style='color:{g[3] if g else '#999'};font-weight:700'>{'' if v is None else v} {arrow}</td>"
+            prev = v if v is not None else prev
+        dash = f"../reports/{aid}/dashboard.html"
+        rows += f"<tr><td><code>{e(aid)}</code></td>{cells}<td><a href='{e(dash)}'>trends</a></td></tr>"
+    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    last = avg(runs[-1])
+    return f"""<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content="{csp}">
+<title>CONFIDENTIAL - Organization security trends</title><style>{CSS}</style></head><body><main>
+<p><span class="conf">CONFIDENTIAL</span> &nbsp; read-only scans</p>
+<h1>Organization security trends</h1>
+<p>{len(runs)} Organization scans. Latest average score <b>{last if last is not None else '–'}</b> across {len(runs[-1]['accounts'])} accounts.</p>
+{charts}
+<h2>Score per account (last {min(8, len(runs))} scans)</h2>
+<p>Weakest accounts first. ▲ better, ▼ worse than the scan before.</p>
+<table><tr><th>Account</th>{head}<th></th></tr>{rows}</table>
+<p>Each run's summary is in <code>org-reports/&lt;run-id&gt;/index.html</code>. Account trend links work when the bucket folders are downloaded together.</p>
+</main></body></html>"""
+
+
 def main() -> int:
     run_id, bucket, region = ENV("RUN_ID"), ENV("REPORT_BUCKET"), ENV("AWS_REGION", "us-east-1")
     sess = boto3.Session(region_name=region)
@@ -197,6 +241,20 @@ def main() -> int:
     prefix = f"org-reports/{run_id}/"
     for name, body in (("index.html", page), ("rollup.json", json.dumps(digest, indent=1, default=str))):
         s3.put_object(Bucket=bucket, Key=prefix + name, Body=guard.redact(body).encode(), ServerSideEncryption="aws:kms")
+    try:
+        hist = []
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix="org-reports/", Delimiter="/"):
+            for c in page.get("CommonPrefixes", []):
+                rid = c["Prefix"].rstrip("/").rsplit("/", 1)[-1]
+                d = _get_json(s3, bucket, f"org-reports/{rid}/rollup.json")
+                if d:
+                    hist.append({"run_id": rid, "accounts": d.get("accounts", {})})
+        dash = org_dashboard(sorted(hist, key=lambda r: r["run_id"]), bucket, region)
+        if dash:
+            s3.put_object(Bucket=bucket, Key="org-reports/dashboard.html", Body=guard.redact(dash).encode(),
+                          ServerSideEncryption="aws:kms", ContentType="text/html")
+    except Exception:  # noqa: BLE001
+        log.exception("org dashboard failed")
     crit = sum((a["summary"].get("critical_paths") or 0) for a in accounts.values())
     threats = [k for k, a in accounts.items() if a["summary"].get("compromise_signs")]
     missing = [k for k, a in accounts.items() if a["summary"].get("status") != "COMPLETED"]
@@ -208,6 +266,7 @@ def main() -> int:
         f"Accounts without a complete report: {', '.join(missing) or 'none'}",
         "",
         f"Summary: s3://{bucket}/{prefix}index.html",
+        f"Trends dashboard: s3://{bucket}/org-reports/dashboard.html",
         f"Open in console (sign in first): https://s3.console.aws.amazon.com/s3/buckets/{bucket}?prefix={prefix}&region={region}",
     ])
     if ENV("TOPIC_ARN"):

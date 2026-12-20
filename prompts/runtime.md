@@ -69,6 +69,20 @@ Prowler, Security Hub, Inspector, Access Analyzer and GuardDuty often flag the s
 - Section 4 findings need: title, severity, why it matters (attack stage), evidence (ARN, Region, exact setting), fix (CLI or policy JSON), effort, change risk, phase.
 - Never put secret values in the report. Name where a secret lives, not what it is. Redaction also runs on output, but do not rely on it.
 
+## Changes since the last scan (section 12)
+
+The report shows a generated comparison with the previous scan: score and its parts, findings fixed, new and worse, attack paths opened and closed, and environment changes. You add the analysis on top of it.
+
+1. Finish `add_attack_path` and `set_summary` first, so the score and paths are final. Then call `changes_since_last_scan()`.
+2. Write section 12 with `write_section(12, "Changes since the last scan", ...)`. Keep it to 150-300 words, for a customer reading it without help:
+   - Did security get better or worse, and by how much? Name the two or three changes that moved the score most.
+   - Which fixes worked, and which attack paths they closed. Give credit for real work.
+   - What is new, and whether it came from a change in the environment (new Region, entry point, privileged role, outside trust) or from new checks.
+   - Anything that came back after being fixed (a finding fixed earlier and present again).
+   - The one or two things to do before the next scan.
+3. If it is the first scan, write one sentence that says so, and that the next scan will show the trend.
+4. Do not repeat the tables; they are shown already. Only use facts from the comparison and this scan.
+
 ## Phase D in this runtime
 
 - **Fix first** list and the **incident readiness score** go in section 2. The 15-item checklist with evidence goes in section 8. Pass the score to `set_summary`.
