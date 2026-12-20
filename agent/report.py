@@ -38,10 +38,24 @@ IAM Access Analyzer (outside access), CloudTrail (who did what), and IAM policy 
 CSS = """
 body{font:14px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1b1f24;margin:0;background:#f6f7f9}
 main{max-width:1180px;margin:0 auto;padding:24px 32px;background:#fff}
+.layout{display:flex;align-items:flex-start;max-width:1460px;margin:0 auto}
+.layout main{flex:1;min-width:0;margin:0}
+nav.toc{position:sticky;top:0;align-self:flex-start;width:250px;flex:0 0 250px;height:100vh;overflow-y:auto;
+ box-sizing:border-box;padding:20px 14px 20px 18px;background:#232f3e;color:#d5dbe3;font-size:13px}
+nav.toc .t{color:#fff;font-weight:700;font-size:14px;margin-bottom:2px}
+nav.toc .sub{color:#9aa5b1;font-size:11px;margin-bottom:12px}
+nav.toc a{display:flex;gap:8px;align-items:baseline;color:#d5dbe3;text-decoration:none;padding:5px 8px;border-radius:5px}
+nav.toc a:hover,nav.toc a:focus{background:#37475a;color:#fff;outline:none}
+nav.toc a .n{color:#9aa5b1;min-width:22px;font-variant-numeric:tabular-nums}
+nav.toc a .c{margin-left:auto;font-size:11px;font-weight:700;border-radius:9px;padding:0 6px;color:#fff}
+nav.toc .group{color:#9aa5b1;font-size:10px;text-transform:uppercase;letter-spacing:.08em;margin:12px 8px 4px}
+nav.toc .top{margin-top:14px;border-top:1px solid #37475a;padding-top:10px}
+h2{scroll-margin-top:12px}
+@media (max-width:900px){.layout{display:block}nav.toc{position:static;width:auto;max-height:none}}
 h1{font-size:24px;margin:0 0 4px} h2{font-size:19px;border-bottom:2px solid #232f3e;padding-bottom:4px;margin-top:36px}
 h3{font-size:16px;margin-top:22px}
 .conf{background:#b00020;color:#fff;font-weight:700;padding:4px 10px;display:inline-block;border-radius:3px;letter-spacing:.08em}
-.meta td{padding:2px 14px 2px 0;border:0}
+.meta{width:auto}.meta td{padding:2px 14px 2px 0;border:0}
 table{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}
 th,td{border:1px solid #d5d9de;padding:5px 7px;text-align:left;vertical-align:top}
 th{background:#eef1f4}
@@ -53,7 +67,7 @@ pre{background:#f1f3f5;padding:8px;overflow:auto;font-size:12px}
 .cards{display:flex;gap:12px;flex-wrap:wrap}.card{border:1px solid #d5d9de;border-radius:6px;padding:10px 16px;min-width:110px}
 .card b{display:block;font-size:24px}
 details{margin:4px 0}summary{cursor:pointer}
-@media print{body{background:#fff}main{padding:0}details{display:block}}
+@media print{body{background:#fff}main{padding:0}details{display:block}nav.toc{display:none}.layout{display:block}}
 """
 
 
@@ -128,6 +142,36 @@ def _prowler_status(results: list[dict]) -> str:
     return f"<h3>Scanner run</h3><p>Prowler: {ok} of {len(results)} services finished.</p>{table}"
 
 
+GROUPS = [("Start here", [2, 12, 3]), ("Details", [4, 5, 6, 7, 8]), ("Fix it", [10]),
+          ("Reference", [9, 11, 13, 14])]
+
+
+def _toc(sections: dict, summary: dict, paths: list, changes: dict | None, facts: dict) -> str:
+    """Sidebar with every section. Plain links (no scripts), so it works offline and with the CSP."""
+    e = html.escape
+    s = summary or {}
+    badge = {
+        3: (sum(1 for p in paths if p.get("severity") == "critical"), "#7d0016"),
+        4: ((s.get("critical") or 0) + (s.get("high") or 0), "#c4370c"),
+    }
+    if changes and not changes.get("first_scan"):
+        d = changes["score"]["delta"]
+        badge[12] = (f"{'+' if d > 0 else ''}{d}", "#2e7d32" if d > 0 else "#b00020" if d < 0 else "#5f6b7a")
+    out = [f"<nav class='toc' aria-label='Report sections'><div class='t'>Attack path assessment</div>"
+           f"<div class='sub'>{e(facts.get('account_id', ''))} · {e(facts.get('date', ''))}</div>"
+           "<a href='#top'><span class='n'>↑</span>Score and summary</a>"]
+    for group, nums in GROUPS:
+        out.append(f"<div class='group'>{e(group)}</div>")
+        for n in nums:
+            sec = sections.get(n)
+            title = sec["title"] if sec else OUTLINE[n]
+            b = badge.get(n)
+            chip = f"<span class='c' style='background:{b[1]}'>{e(str(b[0]))}</span>" if b and b[0] not in (0, "0") else ""
+            out.append(f"<a href='#s{n}'><span class='n'>{e(str(LABEL.get(n, n)))}</span><span>{e(title)}</span>{chip}</a>")
+    out.append("<div class='top'><a href='#top'><span class='n'>↑</span>Back to top</a></div></nav>")
+    return "".join(out)
+
+
 def _change_badge(ch: dict | None) -> str:
     if not ch or ch.get("first_scan"):
         return "<p style='color:#5f6b7a'>First scan of this account. Later scans will show the trend.</p>"
@@ -174,7 +218,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
         if n == 1:
             continue
         if n == 9:
-            body.append(f"<h2>{LABEL.get(9, 9)}. {title}</h2>{_services(native, coverage)}<h3>Prowler</h3>{_baseline(findings)}")
+            body.append(f"<h2 id='s9'>{LABEL.get(9, 9)}. {title}</h2>{_services(native, coverage)}<h3>Prowler</h3>{_baseline(findings)}")
             continue
         sec = sections.get(n)
         inner = sec["html"] if sec else "<p><i>Not completed in this run.</i></p>"
@@ -189,8 +233,9 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
         if n == 14:
             inner = cost.render(stats or {})
         body.append(f"<h2 id='s{n}'>{LABEL.get(n, n)}. {e(sec['title'] if sec else title)}</h2>{inner}")
+    nav = _toc(sections, summary, paths or [], changes, facts)
     csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\"><title>CONFIDENTIAL – AWS attack path "
             f"assessment {e(facts.get('account_id', ''))}</title><style>{CSS}</style></head>"
-            f"<body><main>{''.join(body)}</main></body></html>")
+            f"<body><div class='layout'>{nav}<main id='top'>{''.join(body)}</main></div></body></html>")
