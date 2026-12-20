@@ -20,6 +20,8 @@ def _level(s: dict, sc: dict) -> str:
 
 
 def subject(acct: str, s: dict, sc: dict, status: str) -> str:
+    if not sc.get("scored", True):
+        return f"[AttackPath] {status}: {acct} scan did not finish, not scored"[:99]
     lvl = _level(s, sc).upper()
     head = "COMPROMISE SIGNS" if s.get("compromise_signs") else lvl
     text = (f"[AttackPath] {head}: {acct} readiness {sc['score']}/100 ({sc['grade']}), "
@@ -31,6 +33,13 @@ def subject(acct: str, s: dict, sc: dict, status: str) -> str:
 
 def body(acct: str, alias: str, run_id: str, status: str, error: str, s: dict, sc: dict,
          change: dict, paths: list[dict], findex: list[dict], stats: dict, links: dict) -> str:
+    if not sc.get("scored", True):
+        return "\n".join([
+            f"⚪ {status}   The scan of {acct} {('(' + alias + ')') if alias else ''} did not finish",
+            LINE, f"Run     {run_id}", f"Reason  {error[:400] or 'see the log'}", "",
+            "No score this time. Scanner results that did finish are in the report.",
+            f"📄 Report: {links['report']}", "",
+            "Fix the cause, then start a new scan with ./run-now.sh."])
     lvl = _level(s, sc)
     trend = ""
     if change:

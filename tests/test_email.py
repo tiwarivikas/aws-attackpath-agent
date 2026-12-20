@@ -44,3 +44,12 @@ def test_org_body():
     subj, body = email_text.org_body("r1", accts, [{"risk": "critical"}], 1, LINKS)
     assert subj.isascii() and "avg readiness 60/100" in subj
     assert re.search(r"🟠 1 dev\s+40/100 D ▲ \+5", body) and "No complete report: 2" in body
+
+
+def test_failed_run_is_not_scored():
+    sc = score.compute({}, [])
+    assert not sc["scored"]
+    assert "not scored" in email_text.subject("1", {}, sc, "FAILED")
+    body = email_text.body("1", "", "r", "FAILED", "thinking not supported", {}, sc, {}, [], [], {}, LINKS)
+    assert "did not finish" in body and "thinking not supported" in body and "/100" not in body
+    assert "Not scored" in score.render(sc)

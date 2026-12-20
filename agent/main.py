@@ -183,7 +183,8 @@ def upload_and_notify() -> None:
         (run_dir / "report.html").write_text(guard.redact(page))
         sc = score.compute(tools.S.summary, tools.S.paths)
         (run_dir / "summary.json").write_text(json.dumps(
-            {**tools.S.summary, "security_readiness": sc["score"], "grade": sc["grade"], "score_parts": sc["parts"], "changes": change_sum, "run_stats": stats, "status": R.status, "error": R.error, "facts": R.facts,
+            {**tools.S.summary, "security_readiness": sc["score"] if sc["scored"] else None,
+             "grade": sc["grade"] if sc["scored"] else "", "score_parts": sc["parts"], "changes": change_sum, "run_stats": stats, "status": R.status, "error": R.error, "facts": R.facts,
              "prompt": R.prompt_meta, "minutes": round((time.time() - R.started) / 60)}, indent=2, default=str))
         if tools.S.learnings:
             (run_dir / "learnings.md").write_text(

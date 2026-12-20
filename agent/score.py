@@ -33,13 +33,20 @@ def compute(summary: dict, paths: list[dict]) -> dict:
     ]
     total = int(round(sum(p[2] for p in parts)))
     grade = next(g for g in GRADES if total >= g[0])
-    return {"score": total, "grade": grade[1], "label": grade[2], "color": grade[3],
+    scored = "critical" in s or "readiness_score" in s  # set_summary ran
+    return {"score": total, "grade": grade[1], "label": grade[2], "color": grade[3], "scored": scored,
             "parts": [{"name": n, "max": m, "points": round(v, 1), "why": w} for n, m, v, w in parts],
             "readiness_scored": isinstance(s.get("readiness_score"), int) and s["readiness_score"] >= 0}
 
 
 def render(sc: dict) -> str:
     e = html.escape
+    if not sc.get("scored", True):
+        return ("<div style='border:2px solid #9aa5b1;border-radius:10px;padding:14px 20px;margin:14px 0'>"
+                "<div style='font-size:13px;color:#5f6b7a;text-transform:uppercase'>Security Readiness Score</div>"
+                "<div style='font-size:24px;font-weight:700;color:#5f6b7a'>Not scored</div>"
+                "<p>The AI analysis did not finish in this run, so there is no score. Scanner results are in "
+                "section 9; the reason is in the run status above.</p></div>")
     r, c = 54, 2 * 3.14159 * 54
     dash = c * sc["score"] / 100
     ring = (f'<svg viewBox="0 0 140 140" width="140" height="140" role="img" aria-label="Security Readiness Score '
