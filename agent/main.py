@@ -32,6 +32,7 @@ BEDROCK_REGION = ENV("BEDROCK_REGION", REGION)
 SCAN_REGIONS = ENV("SCAN_REGIONS", "auto")
 MAX_MIN = int(ENV("MAX_RUNTIME_MINUTES", "240"))
 THINKING = int(ENV("THINKING_BUDGET", "16000"))
+EFFORT = ENV("THINKING_EFFORT", "high")  # for models with adaptive thinking
 MAX_TOKENS = int(ENV("MAX_TOKENS", "32000"))
 STACK = ENV("STACK_NAME", "attackpath-agent")
 WORK = Path(ENV("WORK_DIR", "/work"))
@@ -51,6 +52,7 @@ class Run:
     status = "FAILED"
     error = ""
     phases: dict = {}
+    thinking: dict | None = None
     agent = None
     _mark = time.time()
 
@@ -65,7 +67,35 @@ class Run:
 R = Run()
 
 
-def build_agent(system_prompt: str):
+def thinking_options() -> tuple[dict | None, str]:
+    """Pick the thinking settings this model accepts, with one tiny call.
+
+    Newer Claude models (Opus 5 and later) take only adaptive thinking with an effort
+    level; older ones take a token budget. Checking at start means a wrong setting
+    fails in seconds, not after an hour of scanning.
+    """
+    if THINKING <= 0:
+        return None, "off"
+    rt = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION,
+                      config=Config(read_timeout=120, retries={"max_attempts": 4, "mode": "adaptive"}))
+    tries = [({"thinking": {"type": "adaptive"}, "output_config": {"effort": EFFORT}}, f"adaptive, effort {EFFORT}"),
+             ({"thinking": {"type": "enabled", "budget_tokens": THINKING}}, f"budget {THINKING} tokens"),
+             (None, "off")]
+    for extra, label in tries:
+        try:
+            kw = {"additionalModelRequestFields": extra} if extra else {}
+            rt.converse(modelId=MODEL_ID, messages=[{"role": "user", "content": [{"text": "Reply with OK"}]}],
+                        inferenceConfig={"maxTokens": max(2048, THINKING + 1024) if extra else 16}, **kw)
+            log.info("thinking: %s", label)
+            return extra, label
+        except Exception as e:  # noqa: BLE001
+            if "ValidationException" not in type(e).__name__ and "ValidationException" not in str(e):
+                raise
+            log.info("thinking %s not accepted: %s", label, str(e)[:160])
+    return None, "off"
+
+
+def build_agent(system_prompt: str, extra: dict | None):
     from strands import Agent
     from strands.models import BedrockModel
     try:
@@ -74,7 +104,6 @@ def build_agent(system_prompt: str):
     except Exception:  # noqa: BLE001
         from strands.agent.conversation_manager import SlidingWindowConversationManager as CM
         cm = CM(window_size=60)
-    extra = {"thinking": {"type": "enabled", "budget_tokens": THINKING}} if THINKING > 0 else None
     model = BedrockModel(
         model_id=MODEL_ID, region_name=BEDROCK_REGION, max_tokens=max(MAX_TOKENS, THINKING + 8000),
         additional_request_fields=extra,
@@ -229,6 +258,8 @@ def main() -> int:
         log.info("account %s identity %s", R.facts["account_id"], R.facts["identity_arn"])
         R.facts["regions"] = (inventory.regions_with_resources(sess, REGION) if SCAN_REGIONS == "auto"
                               else [r.strip() for r in SCAN_REGIONS.split(",") if r.strip()])
+        # Prove the model and its thinking settings work before the long scans start.
+        R.thinking, R.facts["thinking"] = thinking_options()
         R.phase("Setup and Region discovery")
         system_prompt, R.prompt_meta = prompt_loader.load(
             ENV("PROMPT_SOURCE", "bundled"), ENV("PROMPT_REPO", ""), ENV("PROMPT_REF", "main"))
@@ -277,7 +308,7 @@ def main() -> int:
         log.info("prowler findings=%d service findings=%d resources=%d principals simulated=%d",
                  len(tools.S.findings), len(tools.S.native), len(tools.S.consolidated), len(tools.S.iam_sim))
 
-        agent = build_agent(system_prompt)
+        agent = build_agent(system_prompt, R.thinking)
         R.agent = agent
         result = agent(task_message())
         R.phase("AI analysis and report writing (Bedrock)")

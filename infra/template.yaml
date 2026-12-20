@@ -36,6 +36,11 @@ Parameters:
   ThinkingBudget:
     Type: Number
     Default: 16000
+  ThinkingEffort:
+    Type: String
+    AllowedValues: [low, medium, high, max]
+    Default: high
+    Description: Thinking effort for models with adaptive thinking (Claude Opus 5 and later).
   MaxRuntimeMinutes:
     Type: Number
     Default: 240
@@ -478,6 +483,7 @@ Resources:
             - { Name: INFERENCE_SCOPE, Value: !Ref InferenceScope }
             - { Name: BEDROCK_REGION, Value: !If [BedrockInStackRegion, !Ref AWS::Region, !Ref BedrockRegion] }
             - { Name: THINKING_BUDGET, Value: !Ref ThinkingBudget }
+            - { Name: THINKING_EFFORT, Value: !Ref ThinkingEffort }
             - { Name: MAX_RUNTIME_MINUTES, Value: !Ref MaxRuntimeMinutes }
             - { Name: SCAN_REGIONS, Value: !Ref ScanRegions }
             - { Name: PROMPT_SOURCE, Value: !Ref PromptSource }

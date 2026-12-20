@@ -160,7 +160,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
 <tr><td>Date</td><td>{e(facts.get('date', ''))}</td></tr>
 <tr><td>Identity used</td><td><code>{e(facts.get('identity_arn', ''))}</code></td></tr>
 <tr><td>Regions scanned</td><td>{e(', '.join(facts.get('regions', [])))}</td></tr>
-<tr><td>Model</td><td>{e(facts.get('model', ''))}</td></tr>
+<tr><td>Model</td><td>{e(facts.get('model', ''))} (thinking: {e(facts.get('thinking', '-'))})</td></tr>
 <tr><td>Prompt version</td><td>{prompt_line}</td></tr>
 <tr><td>Run status</td><td>{e(status)}</td></tr>
 </table>
