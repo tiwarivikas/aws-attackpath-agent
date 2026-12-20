@@ -32,6 +32,7 @@ BEDROCK_REGION = ENV("BEDROCK_REGION", REGION)
 SCAN_REGIONS = ENV("SCAN_REGIONS", "auto")
 MAX_MIN = int(ENV("MAX_RUNTIME_MINUTES", "240"))
 THINKING = int(ENV("THINKING_BUDGET", "16000"))
+PROMPT_CACHE = ENV("PROMPT_CACHE", "on").lower() != "off"
 EFFORT = ENV("THINKING_EFFORT", "high")  # for models with adaptive thinking
 MAX_TOKENS = int(ENV("MAX_TOKENS", "32000"))
 STACK = ENV("STACK_NAME", "attackpath-agent")
@@ -109,9 +110,15 @@ def build_agent(system_prompt: str, extra: dict | None, session=None):
     except Exception:  # noqa: BLE001
         from strands.agent.conversation_manager import SlidingWindowConversationManager as CM
         cm = CM(window_size=60)
+    # Prompt caching: each call re-sends the whole conversation. Cached tokens cost 5% of
+    # normal input (Opus 5.5: $0.20 vs $4 per 1M), which cuts the Bedrock bill by about 90%.
+    cache = {}
+    if PROMPT_CACHE:
+        from strands.models import CacheConfig
+        cache = {"cache_config": CacheConfig(strategy="auto")}
     model = BedrockModel(
         model_id=MODEL_ID, region_name=BEDROCK_REGION, max_tokens=max(MAX_TOKENS, THINKING + 8000),
-        additional_request_fields=extra,
+        additional_request_fields=extra, **cache,
         boto_client_config=Config(read_timeout=900, connect_timeout=30,
                                   retries={"max_attempts": 12, "mode": "adaptive"}),
     )

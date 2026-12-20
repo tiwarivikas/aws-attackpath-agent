@@ -278,6 +278,8 @@ Review the prompt: [prompts/assessment.md](prompts/assessment.md), [prompts/runt
 
 ## Cost
 
+The agent uses Bedrock prompt caching. Each AI call re-sends the whole conversation, and cached tokens cost 5% of normal input, so a run costs about 90% less than without caching. Set `PROMPT_CACHE=off` on the task to turn it off.
+
 Every report ends with **Run statistics**: time per step, Bedrock input, output and cache tokens, and an approximate cost (Bedrock + Fargate) from AWS list prices. The trends dashboard shows time and cost per scan, and the Organization report totals them across accounts. Set `INPUT_PRICE_PER_MTOK` / `OUTPUT_PRICE_PER_MTOK` on the task to use your own prices.
 
 ![Run statistics](docs/sample-stats.png)
