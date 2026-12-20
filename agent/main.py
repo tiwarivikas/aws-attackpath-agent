@@ -16,7 +16,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from agent import guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
+from agent import cost, guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -50,6 +50,15 @@ class Run:
     prompt_meta: dict = {}
     status = "FAILED"
     error = ""
+    phases: dict = {}
+    agent = None
+    _mark = time.time()
+
+    @classmethod
+    def phase(cls, name: str) -> None:
+        now = time.time()
+        cls.phases[name] = round(now - cls._mark, 1)
+        cls._mark = now
     finished = threading.Event()
 
 
@@ -111,6 +120,15 @@ def upload_and_notify() -> None:
     prefix = f"reports/{acct}/{R.run_id}/"
     run_dir = WORK / R.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    if R.agent is not None and "AI analysis and report writing (Bedrock)" not in R.phases:
+        R.phase("AI analysis and report writing (Bedrock)")
+    R.phase("Report build and upload")
+    usage = cost.usage_of(R.agent) if R.agent is not None else {}
+    total_s = time.time() - R.started
+    cpu, mem = int(ENV("TASK_CPU", "2048")) / 1024, int(ENV("TASK_MEMORY", "8192")) / 1024
+    stats = {"total_seconds": round(total_s), "phases": dict(R.phases), "usage": usage, "model": MODEL_ID,
+             "cpu": cpu, "mem_gb": mem, "api_reads": (usage.get("tool_calls") or {}).get("aws_read", 0),
+             "cost": cost.estimate(MODEL_ID, usage, REGION, total_s, cpu, mem)}
     changes = {}
     try:
         sc0 = score.compute(tools.S.summary, tools.S.paths)
@@ -131,12 +149,12 @@ def upload_and_notify() -> None:
     try:
         page = report.build(R.facts, tools.S.sections, tools.S.summary, tools.S.findings,
                             R.prowler_results, tools.S.native, tools.S.coverage, R.prompt_meta,
-                            R.status + (f": {R.error}" if R.error else ""), tools.S.paths, changes)
+                            R.status + (f": {R.error}" if R.error else ""), tools.S.paths, changes, stats)
         (run_dir / "attack_paths.json").write_text(json.dumps(tools.S.paths, indent=1))
         (run_dir / "report.html").write_text(guard.redact(page))
         sc = score.compute(tools.S.summary, tools.S.paths)
         (run_dir / "summary.json").write_text(json.dumps(
-            {**tools.S.summary, "security_readiness": sc["score"], "grade": sc["grade"], "score_parts": sc["parts"], "changes": change_sum, "status": R.status, "error": R.error, "facts": R.facts,
+            {**tools.S.summary, "security_readiness": sc["score"], "grade": sc["grade"], "score_parts": sc["parts"], "changes": change_sum, "run_stats": stats, "status": R.status, "error": R.error, "facts": R.facts,
              "prompt": R.prompt_meta, "minutes": round((time.time() - R.started) / 60)}, indent=2, default=str))
         if tools.S.learnings:
             (run_dir / "learnings.md").write_text(
@@ -176,6 +194,8 @@ def upload_and_notify() -> None:
         f"Report: s3://{BUCKET}/{prefix}report.html",
         f"Open in console (sign in first): {console}",
         f"Trends dashboard: s3://{BUCKET}/reports/{acct}/dashboard.html",
+        f"Run: {round(total_s / 60)} min, Bedrock {usage.get('input', 0):,} input / {usage.get('output', 0):,} output tokens, "
+        f"approx. ${stats['cost']['total_usd']:,.2f}",
         f"Prompt used: {R.prompt_meta.get('source')} {R.prompt_meta.get('url') or R.prompt_meta.get('sha', '')}",
     ]
     if tools.S.learnings:
@@ -227,6 +247,7 @@ def main() -> int:
         log.info("account %s identity %s", R.facts["account_id"], R.facts["identity_arn"])
         R.facts["regions"] = (inventory.regions_with_resources(sess, REGION) if SCAN_REGIONS == "auto"
                               else [r.strip() for r in SCAN_REGIONS.split(",") if r.strip()])
+        R.phase("Setup and Region discovery")
         system_prompt, R.prompt_meta = prompt_loader.load(
             ENV("PROMPT_SOURCE", "bundled"), ENV("PROMPT_REPO", ""), ENV("PROMPT_REF", "main"))
 
@@ -262,6 +283,7 @@ def main() -> int:
                            ("consolidated_by_resource.json", tools.S.consolidated),
                            ("cloudtrail_traces.json", tools.S.trail)):
             (tools.S.work / name).write_text(json.dumps(data, indent=1, default=str))
+        R.phase("Prowler, security services, IAM simulation, CloudTrail (in parallel)")
         tools.S.findex = history.findings_index(tools.S.findings, tools.S.native)
         tools.S.regions = R.facts["regions"]
         tools.S.run_id = R.run_id
@@ -274,7 +296,9 @@ def main() -> int:
                  len(tools.S.findings), len(tools.S.native), len(tools.S.consolidated), len(tools.S.iam_sim))
 
         agent = build_agent(system_prompt)
+        R.agent = agent
         result = agent(task_message())
+        R.phase("AI analysis and report writing (Bedrock)")
         if not tools.S.sections:
             tools.S.sections[2] = {"title": "Executive summary",
                                    "html": "<pre>" + guard.redact(str(result))[:50000] + "</pre>"}

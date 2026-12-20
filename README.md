@@ -182,6 +182,11 @@ Review the prompt: [prompts/assessment.md](prompts/assessment.md), [prompts/runt
 
 ## Cost
 
+Every report ends with **Run statistics**: time per step, Bedrock input, output and cache tokens, and an approximate cost (Bedrock + Fargate) from AWS list prices. The trends dashboard shows time and cost per scan, and the Organization report totals them across accounts. Set `INPUT_PRICE_PER_MTOK` / `OUTPUT_PRICE_PER_MTOK` on the task to use your own prices.
+
+![Run statistics](docs/sample-stats.png)
+
+
 You pay for what runs in your account: Bedrock tokens (most of the cost; Opus with thinking over a 1 to 3 hour run), Fargate for the task's runtime, CodeBuild for a few build minutes, and small S3, SNS, ECR and CloudWatch charges. Lower `ThinkingBudget` or `MaxRuntimeMinutes` to cap a run.
 
 ## Settings without questions

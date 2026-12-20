@@ -2,16 +2,16 @@
 import html
 from collections import defaultdict
 
-from agent import diagram, history, score
+from agent import cost, diagram, history, score
 
 OUTLINE = {
     1: "Header", 2: "Executive summary", 12: "Changes since the last scan", 3: "Critical attack paths", 4: "Key findings",
     5: "Broad permissions", 6: "Internet-facing endpoints", 7: "Data stores and external access",
     8: "Detection and logging coverage", 9: "Full baseline results", 10: "Remediation plan",
-    11: "Method and limits", 13: "How to read this report",
+    11: "Method and limits", 13: "How to read this report", 14: "Run statistics",
 }
 
-LABEL = {12: "2b", 13: "12"}  # display numbers; the agent writes sections by their key
+LABEL = {12: "2b", 13: "12", 14: "13"}  # display numbers; the agent writes sections by their key
 
 READ_ME = """
 <p>This report was made by a read-only scan. It looked at settings and permissions only. Nothing in the account was changed.</p>
@@ -29,6 +29,7 @@ Boxes on many lines are choke points: one fix cuts every line through them.</td>
 <tr><td>Safe fix</td><td>The first step that can be undone, such as turning off a key instead of deleting it.</td></tr>
 <tr><td>Sources</td><td>Prowler (open-source checks), GuardDuty (threats), Security Hub (controls), Inspector (software flaws),
 IAM Access Analyzer (outside access), CloudTrail (who did what), and IAM policy simulation.</td></tr>
+<tr><td>Run statistics</td><td>Time taken, Bedrock tokens and approximate cost of this scan, at the end of the report.</td></tr>
 <tr><td>Trends dashboard</td><td><code>dashboard.html</code> in the account's report folder shows every scan over time.</td></tr>
 </table>
 <p>Findings were checked with direct API calls before they were reported. See section 11 for what was not covered.</p>
@@ -140,7 +141,7 @@ def _change_badge(ch: dict | None) -> str:
 
 def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
           prowler_results: list[dict], native: list[dict], coverage: list[dict], prompt_meta: dict, status: str, paths: list[dict] | None = None,
-          changes: dict | None = None) -> str:
+          changes: dict | None = None, stats: dict | None = None) -> str:
     e = html.escape
     s = summary or {}
     cards = "".join(f"<div class='card'><span class='sev {k}'>{k}</span><b>{s.get(k, '–')}</b></div>"
@@ -185,6 +186,8 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
             inner = history.render_changes(changes or {"first_scan": True}) + (inner if sec else "")
         if n == 13:
             inner = READ_ME
+        if n == 14:
+            inner = cost.render(stats or {})
         body.append(f"<h2 id='s{n}'>{LABEL.get(n, n)}. {e(sec['title'] if sec else title)}</h2>{inner}")
     csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
     return (f"<!doctype html><html><head><meta charset='utf-8'>"

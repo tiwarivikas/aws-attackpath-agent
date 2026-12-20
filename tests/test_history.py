@@ -92,3 +92,25 @@ def test_dashboards():
     org = rollup.org_dashboard([{"run_id": r["run_id"], "accounts": {"1": r, "2": {**r, "security_readiness": 30}}} for r in runs],
                                "b", "ap-south-1")
     assert "Organization security trends" in org and "../reports/1/dashboard.html" in org
+
+
+def test_run_stats_section_and_cost():
+    from agent import cost
+    p, note = cost.bedrock_prices("global.anthropic.claude-opus-5-5-v1:0")
+    assert p[:2] == (4.0, 20.0) and "Global" in note
+    assert cost.bedrock_prices("us.anthropic.claude-opus-5-5-v1:0")[0][0] == 4.4
+    u = {"input": 2_000_000, "output": 300_000, "cache_read": 0, "cache_write": 0, "model_calls": 80,
+         "tool_calls": {"aws_read": 120, "write_section": 11}}
+    c = cost.estimate("global.anthropic.claude-opus-5-5-v1:0", u, "ap-south-1", 7200, 2, 8)
+    assert c["bedrock_usd"] == 14.0 and abs(c["fargate_usd"] - 0.245) < 0.001
+    stats = {"total_seconds": 7200, "phases": {"Setup": 60, "Scans": 3600}, "usage": u, "cost": c,
+             "model": "global.anthropic.claude-opus-5-5-v1:0", "cpu": 2, "mem_gb": 8, "api_reads": 120}
+    page = report.build({"account_id": "1"}, {}, {}, [], [], [], [], {}, "COMPLETED", [], None, stats)
+    tail = page[page.index("id='s14'"):]
+    assert "13. Run statistics" in page and "2,000,000" in tail and "$14.24" in tail and "2h 00m" in tail
+    assert page.index("id='s13'") < page.index("id='s14'")
+
+
+def test_usage_of_handles_missing_agent():
+    from agent import cost
+    assert cost.usage_of(object())["input"] == 0

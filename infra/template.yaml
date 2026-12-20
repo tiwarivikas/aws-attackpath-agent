@@ -473,6 +473,9 @@ Resources:
             - { Name: STACK_NAME, Value: !Ref AWS::StackName }
             - { Name: MEMBER_ROLE_NAME, Value: !Ref MemberRoleName }
             - { Name: HUB_ACCOUNT, Value: !Ref AWS::AccountId }
+            - { Name: TASK_CPU, Value: !Ref TaskCpu }
+            - { Name: TASK_MEMORY, Value: !Ref TaskMemory }
+            - { Name: MAX_CONCURRENCY, Value: !Ref MaxConcurrency }
             - { Name: EXTERNAL_ID, Value: !Ref ExternalId }
 
   # ---------- schedule ----------

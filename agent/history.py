@@ -319,6 +319,16 @@ def _chart(points: list[tuple[str, float | None]], color: str, ymax: float, titl
             f"<polyline points='{line}' fill='none' stroke='{color}' stroke-width='2.5'/>{dots}{xl}</svg></div>")
 
 
+def _mins(r):
+    s = (r.get("run_stats") or {}).get("total_seconds")
+    return "" if s is None else f"{round(s / 60)} min"
+
+
+def _usd(r):
+    c = ((r.get("run_stats") or {}).get("cost") or {}).get("total_usd")
+    return "" if c is None else f"${c:,.2f}"
+
+
 def render_dashboard(account: str, alias: str, runs: list[dict], bucket: str, region: str) -> str:
     """Trends across every scan of one account. Links are relative, so the folder works offline too."""
     from agent.report import CSS
@@ -348,6 +358,7 @@ def render_dashboard(account: str, alias: str, runs: list[dict], bucket: str, re
                  f"<td>{r.get('critical_paths', '')}</td><td>{r.get('critical', '')}</td><td>{r.get('high', '')}</td>"
                  f"<td>{ch.get('fixed', '')}</td><td>{ch.get('new', '')}</td>"
                  f"<td>{'YES' if r.get('compromise_signs') else ''}</td>"
+                 f"<td>{_mins(r)}</td><td>{_usd(r)}</td>"
                  f"<td><a href='{link}'>report</a> · <a href='{e(con)}'>console</a></td></tr>")
     trend = (last.get("security_readiness") or 0) - (first.get("security_readiness") or 0)
     csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
@@ -361,7 +372,9 @@ since the first scan.</p>
 {charts}
 <h2>Every scan</h2>
 <table><tr><th>Date</th><th>Score</th><th>Change</th><th>Verdict</th><th>Critical paths</th><th>Critical</th><th>High</th>
-<th>Fixed</th><th>New</th><th>Compromise</th><th>Open</th></tr>{rows}</table>
+<th>Fixed</th><th>New</th><th>Compromise</th><th>Time</th><th>Approx. cost</th><th>Open</th></tr>{rows}</table>
+<p>Total approx. cost of these {len(runs)} scans: <b>${sum(((r.get('run_stats') or {}).get('cost') or {}).get('total_usd') or 0 for r in runs):,.2f}</b>
+(AWS list prices; your bill is the true cost).</p>
 <h2>How to read this page</h2>
 <ul><li><b>Security Readiness Score</b> (0-100) shows how ready the account is for a future attack. It is the same formula every time,
 so a change means the account changed.</li>

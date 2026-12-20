@@ -118,6 +118,24 @@ def _org_score(accounts: dict) -> str:
             f"<p>Weakest account: <code>{html.escape(worst[1])}</code> at {worst[0]}. An attacker needs only one weak account.</p></div>")
 
 
+def _org_stats(accounts: dict) -> str:
+    rows, tot_s, tot_in, tot_out, tot_usd = "", 0, 0, 0, 0.0
+    for aid, a in sorted(accounts.items()):
+        st = (a.get("summary") or {}).get("run_stats") or {}
+        u, c = st.get("usage") or {}, st.get("cost") or {}
+        tot_s += st.get("total_seconds") or 0
+        tot_in += u.get("input") or 0
+        tot_out += u.get("output") or 0
+        tot_usd += c.get("total_usd") or 0
+        rows += (f"<tr><td><code>{html.escape(aid)}</code></td><td>{round((st.get('total_seconds') or 0) / 60)} min</td>"
+                 f"<td>{u.get('input', 0):,}</td><td>{u.get('output', 0):,}</td><td>${c.get('total_usd', 0):,.2f}</td></tr>")
+    return (f"<p>Approx. cost from AWS list prices, without discounts or tax. Accounts run {html.escape(os.environ.get('MAX_CONCURRENCY', 'a few'))} at a time, "
+            "so wall-clock time is shorter than the sum.</p>"
+            f"<table style='width:auto'><tr><th>Account</th><th>Time</th><th>Input tokens</th><th>Output tokens</th><th>Approx. cost</th></tr>{rows}"
+            f"<tr><td><b>Total</b></td><td><b>{round(tot_s / 60)} min</b></td><td><b>{tot_in:,}</b></td><td><b>{tot_out:,}</b></td>"
+            f"<td><b>${tot_usd:,.2f}</b></td></tr></table>")
+
+
 def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region) -> str:
     e = html.escape
     tot = {k: sum((a.get("summary") or {}).get(k) or 0 for a in accounts.values())
@@ -166,6 +184,7 @@ has critical paths, or shows signs of compromise.</p>
 <table><tr><th>Risk</th><th>Trusted principal / account</th><th>Role</th><th>Privileged actions</th><th>Condition</th><th>Why</th></tr>{prow}</table>
 <h2>Organization controls</h2>{scp_html}
 <h3>Delegated administrators</h3><table><tr><th>Service</th><th>Account</th></tr>{da_rows}</table>
+<h2>Run statistics</h2>{_org_stats(accounts)}
 <h2>Skipped accounts</h2>{"<table><tr><th>Account</th><th>Name</th><th>Reason</th></tr>" + sk + "</table>" if sk else "<p>None.</p>"}
 </main></body></html>"""
 
