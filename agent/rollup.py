@@ -279,7 +279,10 @@ def main() -> int:
              "dashboard": f"https://s3.console.aws.amazon.com/s3/object/{bucket}?prefix=org-reports/dashboard.html&region={region}"}
     subj, msg = email_text.org_body(run_id, accounts, paths, len(plan.get("skipped", [])), links)
     if ENV("TOPIC_ARN"):
-        sess.client("sns").publish(TopicArn=ENV("TOPIC_ARN"), Message=guard.redact(msg), Subject=subj)
+        try:
+            sess.client("sns").publish(TopicArn=ENV("TOPIC_ARN"), Message=guard.redact(msg), Subject=subj)
+        except Exception:  # noqa: BLE001  (the report is saved; do not fail the run on email)
+            log.exception("sns publish failed")
     log.info("ORG REPORT s3://%s/%sindex.html", bucket, prefix)
     return 0
 

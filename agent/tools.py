@@ -40,9 +40,18 @@ class State:
     summary: dict = {}
     learnings: list = []
     calls: int = 0
+    persist = None  # set by main: saves sections, paths, summary, learnings to the checkpoint
 
 
 S = State()
+
+
+def _persist():
+    if S.persist:
+        try:
+            S.persist()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _out(obj) -> str:
@@ -281,6 +290,7 @@ def write_section(number: int, title: str, html: str) -> str:
         html: section body.
     """
     S.sections[number] = {"title": title, "html": guard.safe_html(guard.redact(html))}
+    _persist()
     return _out({"written": number, "sections": sorted(S.sections)})
 
 
@@ -317,6 +327,7 @@ def add_attack_path(path_id: int, severity: str, title: str, hops: list[dict]) -
         clean.append({k: guard.redact(str(h.get(k, "")))[:200] for k in ("layer", "id", "label", "kind")})
     S.paths = [p for p in S.paths if p["id"] != path_id]
     S.paths.append({"id": path_id, "severity": sev, "title": guard.redact(title)[:200], "hops": clean})
+    _persist()
     return _out({"paths": len(S.paths)})
 
 
@@ -354,6 +365,7 @@ def set_summary(critical: int, high: int, medium: int, low: int,
                  "critical_paths": critical_paths, "compromise_signs": compromise_signs,
                  "readiness_score": readiness_score,
                  "headline": guard.redact(headline)[:300]}
+    _persist()
     return _out({"ok": True})
 
 
@@ -368,6 +380,7 @@ def record_learning(text: str) -> str:
         text: the suggestion, one or two sentences.
     """
     S.learnings.append(guard.redact(text)[:1000])
+    _persist()
     return _out({"recorded": len(S.learnings)})
 
 

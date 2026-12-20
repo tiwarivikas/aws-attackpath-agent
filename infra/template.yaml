@@ -41,6 +41,16 @@ Parameters:
     AllowedValues: [low, medium, high, max]
     Default: high
     Description: Thinking effort for models with adaptive thinking (Claude Opus 5 and later).
+  ResumeMaxHours:
+    Type: Number
+    Default: 24
+    MinValue: 0
+    Description: A new scan continues an unfinished one younger than this; 0 always starts fresh.
+  ResumeMaxAttempts:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    Description: Tasks that may work on one scan before it is given up and a fresh one starts.
   MaxRuntimeMinutes:
     Type: Number
     Default: 240
@@ -398,7 +408,6 @@ Resources:
                   - ssm:GetParameters
                   - ssm:GetParametersByPath
                   - ssm:GetParameterHistory
-                  - kms:Decrypt
                   - ec2:GetPasswordData
                   - dynamodb:GetItem
                   - dynamodb:BatchGetItem
@@ -409,6 +418,17 @@ Resources:
                   - rds-db:connect
                   - redshift:GetClusterCredentials
                   - sts:GetFederationToken
+              # Decrypt only through SNS (encrypted report topic) and S3 (own report
+              # bucket, where earlier reports and checkpoints live). Never directly.
+              - Sid: DecryptOnlyViaSnsAndS3
+                Effect: Deny
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    kms:ViaService:
+                      - !Sub sns.${AWS::Region}.amazonaws.com
+                      - !Sub s3.${AWS::Region}.amazonaws.com
               - Sid: NoDataReadsOutsideOwnBucket
                 Effect: Deny
                 Action: [s3:GetObject, s3:GetObjectVersion]
@@ -484,6 +504,8 @@ Resources:
             - { Name: BEDROCK_REGION, Value: !If [BedrockInStackRegion, !Ref AWS::Region, !Ref BedrockRegion] }
             - { Name: THINKING_BUDGET, Value: !Ref ThinkingBudget }
             - { Name: THINKING_EFFORT, Value: !Ref ThinkingEffort }
+            - { Name: RESUME_MAX_HOURS, Value: !Ref ResumeMaxHours }
+            - { Name: RESUME_MAX_ATTEMPTS, Value: !Ref ResumeMaxAttempts }
             - { Name: MAX_RUNTIME_MINUTES, Value: !Ref MaxRuntimeMinutes }
             - { Name: SCAN_REGIONS, Value: !Ref ScanRegions }
             - { Name: PROMPT_SOURCE, Value: !Ref PromptSource }
@@ -747,7 +769,8 @@ Resources:
                         { "Name": "RUN_ID", "Value.$": "$.run_id" },
                         { "Name": "NOTIFY", "Value": "${NotifyEach}" } ] } ] }
                     },
-                    "Retry": [ { "ErrorEquals": ["ECS.AmazonECSException", "States.Timeout"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 } ],
+                    "Retry": [ { "ErrorEquals": ["ECS.AmazonECSException", "States.Timeout"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 },
+                               { "ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 120, "MaxAttempts": 2, "BackoffRate": 1 } ],
                     "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ScanFailed" } ],
                     "End": true
                   },

@@ -5,6 +5,10 @@
 #   ./run-now.sh --accounts 111122223333,444455556666   # Organization mode: only these accounts
 #   ./run-now.sh --ous ou-ab12-xxxxxxxx --exclude 777788889999
 #   ./run-now.sh --follow                          # also stream the live log (Ctrl-C stops watching, not the scan)
+#   ./run-now.sh --fresh                           # start a new scan; do not continue an unfinished one
+#
+# By default a scan continues the newest unfinished scan of the account (younger than
+# ResumeMaxHours, default 24), so finished steps are not repeated.
 #
 # Works from CloudShell in the account and Region where ./deploy.sh ran. No clone of the
 # repo is needed: the same steps are in the stack output "RunNowCommand".
@@ -15,14 +19,15 @@ REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/nu
 [ -n "$REGION" ] || { echo "Set AWS_REGION first" >&2; exit 1; }
 export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION"
 
-ACCOUNTS="" OUS="" EXCLUDE="" FOLLOW=0
+ACCOUNTS="" OUS="" EXCLUDE="" FOLLOW=0 FRESH=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --accounts) ACCOUNTS="$2"; shift 2 ;;
     --ous) OUS="$2"; shift 2 ;;
     --exclude) EXCLUDE="$2"; shift 2 ;;
     --follow) FOLLOW=1; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    --fresh) FRESH=1; shift ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -52,10 +57,14 @@ print(json.dumps(d))' "$ACCOUNTS" "$OUS" "$EXCLUDE")
 else
   [ -z "$ACCOUNTS$OUS$EXCLUDE" ] || echo "Note: --accounts/--ous/--exclude apply to Organization mode only; scanning this account."
   SUBNETS=$(param SubnetIds)
+  OVERRIDES=()
+  if [ "$FRESH" = 1 ]; then
+    OVERRIDES=(--overrides '{"containerOverrides":[{"name":"scanner","environment":[{"name":"RESUME","value":"off"}]}]}')
+  fi
   TASK=$(aws ecs run-task --cluster "$(out ClusterName)" --task-definition "$(out TaskDefinitionArn)" \
     --launch-type FARGATE --count 1 --started-by run-now \
     --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$(out SecurityGroupId)],assignPublicIp=$(param AssignPublicIp)}" \
-    --query 'tasks[0].taskArn' --output text)
+    "${OVERRIDES[@]}" --query 'tasks[0].taskArn' --output text)
   [ -n "$TASK" ] && [ "$TASK" != None ] || { echo "Could not start the task." >&2; exit 1; }
   echo "Scan started: task ${TASK##*/}. It takes 1-4 hours and stops by itself."
 fi

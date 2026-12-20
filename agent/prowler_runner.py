@@ -72,26 +72,40 @@ def _run_one_inner(svc: str, regions: list[str], out_root: Path, timeout_s: int,
 
 def run_all(regions: list[str], out_root: Path, parallel: int = 4,
             timeout_s: int = 600, retry_timeout_s: int = 1500,
-            role_arn: str = "", external_id: str = "") -> list[dict]:
+            role_arn: str = "", external_id: str = "", skip: set | None = None,
+            on_done=None) -> list[dict]:
     # Prowler assumes the member role itself and refreshes the credentials on long runs.
     role = ["-R", role_arn, "-I", external_id, "-T", "3600"] if role_arn else []
-    services = list_services()
+    skip = skip or set()
+    all_services = list_services()
+    services = [s for s in all_services if s not in skip]
+    if skip:
+        log.info("prowler: %d services already done in an earlier attempt", len(all_services) - len(services))
     _DONE.update(n=0, total=len(services))
+
+    def run(svc, t):
+        r = _run_one(svc, regions, out_root, t, role)
+        if r["status"] == "ok" and on_done:
+            try:
+                on_done(svc, out_root / svc)
+            except Exception as e:  # noqa: BLE001
+                log.warning("checkpoint for %s failed: %s", svc, e)
+        return r
     log.info("prowler: %d services, %d in parallel, regions=%s", len(services), parallel, regions or "all")
     with ThreadPoolExecutor(parallel) as pool:
-        results = list(pool.map(lambda s: _run_one(s, regions, out_root, timeout_s, role), services))
+        results = list(pool.map(lambda s: run(s, timeout_s), services))
     failed = [r["service"] for r in results if r["status"] != "ok"]
     if failed:
         log.info("prowler: retrying %d services once: %s", len(failed), failed)
         _DONE.update(n=0, total=len(failed))
         with ThreadPoolExecutor(parallel) as pool:
             retried = {r["service"]: r for r in pool.map(
-                lambda s: _run_one(s, regions, out_root, retry_timeout_s, role), failed)}
+                lambda s: run(s, retry_timeout_s), failed)}
         results = [retried.get(r["service"], r) for r in results]
         for r in results:
             if r["service"] in retried:
                 r["retried"] = True
-    return results
+    return [{"service": s, "status": "ok", "note": "earlier attempt"} for s in sorted(skip)] + results
 
 
 def load_findings(out_root: Path) -> list[dict]:

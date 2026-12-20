@@ -138,6 +138,21 @@ Without the repo, copy the `RunNowCommand` output of the stack (CloudFormation c
 
 Container Insights with enhanced observability is on for the scan cluster, so the ECS console shows CPU, memory, network and disk for each scan task (ECS → Clusters → the cluster → Tasks → the task → Metrics, or CloudWatch → Container Insights). It covers tasks started after it was turned on. It adds a few cents per scan; set the stack parameter `ContainerInsights=disabled` to turn it off.
 
+## When a scan fails: it resumes
+
+Each step saves its result in S3 when it finishes (`reports/<account>/<run-id>/checkpoint/`):
+
+| Step | Saved when |
+|---|---|
+| Each Prowler service | that service finishes |
+| IAM simulation, security services, CloudTrail | each step finishes |
+| AI analysis | after every message (Strands S3 session), plus report sections, attack paths and summary |
+
+- Inside one task, a failed AI step is retried twice, with the conversation kept.
+- The next scan of the account (`./run-now.sh`, the schedule, or `./deploy.sh`) continues the newest unfinished scan: finished steps are not run again, and the same report folder is used. It does so for 24 hours (`ResumeMaxHours`) and up to 3 tries (`ResumeMaxAttempts`); after that a fresh scan starts.
+- In Organization mode, Step Functions retries a failed account twice, and each retry resumes.
+- `./run-now.sh --fresh` always starts a new scan.
+
 ## Run it again or change it
 
 Run the setup command again. It finds the existing deployment and asks:

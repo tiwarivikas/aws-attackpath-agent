@@ -16,7 +16,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from agent import cost, email_text, guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
+from agent import checkpoint, cost, email_text, guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -41,6 +41,9 @@ TARGET = ENV("TARGET_ACCOUNT_ID", "")
 MEMBER_ROLE = ENV("MEMBER_ROLE_NAME", "AttackPathScannerRole")
 EXTERNAL_ID = ENV("EXTERNAL_ID", "")
 NOTIFY = ENV("NOTIFY", "true").lower() == "true"
+RESUME = ENV("RESUME", "auto").lower()  # auto | off
+RESUME_MAX_HOURS = float(ENV("RESUME_MAX_HOURS", "24"))
+RESUME_MAX_ATTEMPTS = int(ENV("RESUME_MAX_ATTEMPTS", "3"))
 
 
 class Run:
@@ -53,6 +56,8 @@ class Run:
     error = ""
     phases: dict = {}
     thinking: dict | None = None
+    attempt = 1
+    resumed = False
     agent = None
     _mark = time.time()
 
@@ -95,7 +100,7 @@ def thinking_options() -> tuple[dict | None, str]:
     return None, "off"
 
 
-def build_agent(system_prompt: str, extra: dict | None):
+def build_agent(system_prompt: str, extra: dict | None, session=None):
     from strands import Agent
     from strands.models import BedrockModel
     try:
@@ -110,8 +115,12 @@ def build_agent(system_prompt: str, extra: dict | None):
         boto_client_config=Config(read_timeout=900, connect_timeout=30,
                                   retries={"max_attempts": 12, "mode": "adaptive"}),
     )
-    return Agent(model=model, system_prompt=system_prompt, tools=tools.ALL,
-                 conversation_manager=cm, callback_handler=None)
+    import warnings
+    kw = {"session_manager": session} if session is not None else {}
+    with warnings.catch_warnings():  # conversation_manager is deprecated in 1.x, removed in 2.0 (pinned <2)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return Agent(model=model, system_prompt=system_prompt, tools=tools.ALL, callback_handler=None,
+                     conversation_manager=cm, **kw)
 
 
 def task_message() -> str:
@@ -232,12 +241,102 @@ def watchdog() -> None:
         os._exit(2)
 
 
+def _collect(sess, cp, role_arn: str) -> None:
+    """Prowler, IAM simulation, security services and CloudTrail, side by side.
+
+    Each step is saved to the checkpoint when it finishes, and each Prowler service too,
+    so a later attempt redoes only what did not finish.
+    """
+    S = tools.S
+    regions = R.facts["regions"]
+    prowler_root = S.work / "prowler"
+    done_svcs = cp.restore_prowler(prowler_root) if cp else set()
+    prowler_budget = int(MAX_MIN * 60 * 0.45)
+
+    def step(name, fn):
+        if cp and cp.has(name):
+            log.info("%s: reused from the earlier attempt", name)
+            return cp.load(name)
+        out = fn()
+        if cp:
+            cp.save_step(name, out)
+        return out
+
+    with ThreadPoolExecutor(4) as pool:
+        sim = pool.submit(step, "iam_simulation", lambda: inventory.iam_simulation(sess, STACK, R.facts["account_id"]))
+        nat = pool.submit(step, "security_services", lambda: list(native_findings.collect(sess, regions)))
+        trl = pool.submit(step, "cloudtrail", lambda: list(trail_events.collect(sess, regions)))
+        if cp and cp.has("prowler"):
+            pr = None
+            R.prowler_results = cp.load("prowler", [])
+            log.info("prowler: reused from the earlier attempt")
+        else:
+            pr = pool.submit(prowler_runner.run_all, regions, prowler_root, 4, min(600, prowler_budget),
+                             min(1500, prowler_budget), role_arn, EXTERNAL_ID, done_svcs,
+                             cp.save_prowler_service if cp else None)
+        if pr is not None:
+            try:
+                R.prowler_results = pr.result(timeout=prowler_budget * 2 + 120)
+                if cp:
+                    cp.save_step("prowler", R.prowler_results)
+            except Exception as e:  # noqa: BLE001
+                log.exception("prowler phase failed")
+                R.error = f"prowler: {e}"
+        S.iam_sim = sim.result()
+        try:
+            S.native, S.coverage = nat.result()
+        except Exception as e:  # noqa: BLE001
+            log.exception("security service findings failed")
+            R.error = (R.error + f"; security services: {e}").strip("; ")
+        try:
+            S.trail, S.trail_coverage = trl.result()
+        except Exception as e:  # noqa: BLE001
+            log.exception("cloudtrail lookup failed")
+            R.error = (R.error + f"; cloudtrail lookup: {e}").strip("; ")
+
+
+def _run_agent(system_prompt: str, cp) -> object:
+    """Run the AI analysis. The conversation is saved in S3 after every message, so a
+    new attempt continues it. A failure inside this task is retried twice in place."""
+    S = tools.S
+    session = None
+    if cp:
+        from strands.session.s3_session_manager import S3SessionManager
+        session = S3SessionManager(session_id="analysis", bucket=BUCKET, prefix=cp.agent_prefix(),
+                                   region_name=REGION)
+    resumed = bool(cp and cp.has("agent_started"))
+    last = None
+    for attempt in range(3):
+        if time.time() > S.deadline - 10 * 60:
+            break
+        agent = build_agent(system_prompt, R.thinking, session)
+        R.agent = agent
+        if cp and not cp.has("agent_started"):
+            cp.mark("agent_started")
+        if resumed or attempt > 0 or len(agent.messages) > 0:
+            msg = (f"You were interrupted and this run was resumed. Your earlier work is kept: report sections "
+                   f"{sorted(S.sections) or 'none'}, {len(S.paths)} attack paths, summary "
+                   f"{'set' if S.summary else 'not set'}. Time left: "
+                   f"{round((S.deadline - time.time()) / 60)} minutes. Continue from where you stopped. "
+                   "Do not redo finished sections; finish the remaining ones and call set_summary.")
+        else:
+            msg = task_message()
+        try:
+            return agent(msg)
+        except Exception as e:  # noqa: BLE001
+            last = e
+            log.exception("AI analysis failed (try %d of 3)", attempt + 1)
+            if "ValidationException" in type(e).__name__ and not S.sections:
+                break  # a bad request will not fix itself
+            time.sleep(30 * (attempt + 1))
+    raise last or RuntimeError("no time left for the AI analysis")
+
+
 def main() -> int:
-    tools.S.work = WORK / R.run_id
-    tools.S.work.mkdir(parents=True, exist_ok=True)
+    hub = boto3.Session(region_name=REGION)
+    s3 = hub.client("s3")
     tools.S.deadline = R.started + MAX_MIN * 60
     tools.S.home_region = REGION
-    hub = boto3.Session(region_name=REGION)
     role_arn = ""
     try:
         if TARGET and TARGET != hub.client("sts").get_caller_identity()["Account"]:
@@ -248,79 +347,110 @@ def main() -> int:
             sess = hub
     except Exception as e:  # noqa: BLE001
         R.facts = {"account_id": TARGET or "unknown"}
+        tools.S.work = WORK / R.run_id
+        tools.S.work.mkdir(parents=True, exist_ok=True)
         R.error = f"cannot use the scanner role in {TARGET}: {e}"
         upload_and_notify()
         return 1
     tools.S.session = sess
-    threading.Thread(target=watchdog, daemon=True).start()
+    cp = None
     try:
         R.facts = inventory.account_facts(sess)
+        acct = R.facts["account_id"]
+        # Resume an unfinished run of this account, or start a new one.
+        # In Organization mode Step Functions passes RUN_ID and retries a failed account with
+        # the same RUN_ID, so that run's checkpoint is used as it is.
+        if RESUME != "off" and BUCKET and not ENV("RUN_ID"):
+            try:
+                rid, why = checkpoint.find_resumable(s3, BUCKET, acct, RESUME_MAX_HOURS, RESUME_MAX_ATTEMPTS)
+                log.info("resume: %s", why)
+                if rid:
+                    R.run_id = rid
+            except Exception:  # noqa: BLE001
+                log.exception("resume check failed; starting a new run")
+        tools.S.work = WORK / R.run_id
+        tools.S.work.mkdir(parents=True, exist_ok=True)
+        if BUCKET:
+            cp = checkpoint.Checkpoint(s3, BUCKET, acct, R.run_id)
+            cp.load_meta()
+            R.attempt = cp.start_attempt(ENV("IMAGE_TAG", ""))
+            R.resumed = R.attempt > 1
+            saved = cp.load("agent_state", {}) or {}
+            tools.S.sections = {int(k): v for k, v in (saved.get("sections") or {}).items()}
+            tools.S.paths = saved.get("paths") or []
+            tools.S.summary = saved.get("summary") or {}
+            tools.S.learnings = saved.get("learnings") or []
+            tools.S.persist = lambda: cp.save("agent_state", {
+                "sections": tools.S.sections, "paths": tools.S.paths,
+                "summary": tools.S.summary, "learnings": tools.S.learnings})
+            if R.resumed:
+                prev_facts = cp.load("facts")
+                if prev_facts:
+                    R.facts.update(prev_facts)
+        threading.Thread(target=watchdog, daemon=True).start()
         R.facts.update({"date": dt.date.today().isoformat(), "model": MODEL_ID})
-        log.info("account %s identity %s", R.facts["account_id"], R.facts["identity_arn"])
-        R.facts["regions"] = (inventory.regions_with_resources(sess, REGION) if SCAN_REGIONS == "auto"
-                              else [r.strip() for r in SCAN_REGIONS.split(",") if r.strip()])
+        log.info("account %s identity %s run %s attempt %d", acct, R.facts["identity_arn"], R.run_id, R.attempt)
+        if not R.facts.get("regions"):
+            R.facts["regions"] = (inventory.regions_with_resources(sess, REGION) if SCAN_REGIONS == "auto"
+                                  else [r.strip() for r in SCAN_REGIONS.split(",") if r.strip()])
         # Prove the model and its thinking settings work before the long scans start.
         R.thinking, R.facts["thinking"] = thinking_options()
+        if cp:
+            cp.save("facts", {"regions": R.facts["regions"], "first_started": R.facts.get("first_started")
+                              or dt.datetime.now(dt.timezone.utc).isoformat()})
         R.phase("Setup and Region discovery")
         system_prompt, R.prompt_meta = prompt_loader.load(
             ENV("PROMPT_SOURCE", "bundled"), ENV("PROMPT_REPO", ""), ENV("PROMPT_REF", "main"))
+        if cp and cp.has("prompt_meta"):
+            # Keep the prompt version the run started with, so one report uses one prompt.
+            saved_meta = cp.load("prompt_meta") or {}
+            if saved_meta.get("sha") and saved_meta.get("sha") != R.prompt_meta.get("sha") and saved_meta.get("url"):
+                system_prompt, R.prompt_meta = prompt_loader.load(
+                    "github", saved_meta.get("repo", ""), saved_meta["sha"])
+        elif cp:
+            cp.save_step("prompt_meta", R.prompt_meta)
 
-        # Prowler, IAM simulation and the AWS security services run side by side.
-        prowler_budget = int(MAX_MIN * 60 * 0.45)
-        with ThreadPoolExecutor(4) as pool:
-            sim = pool.submit(inventory.iam_simulation, sess, STACK, R.facts["account_id"])
-            nat = pool.submit(native_findings.collect, sess, R.facts["regions"])
-            trl = pool.submit(trail_events.collect, sess, R.facts["regions"])
-            pr = pool.submit(prowler_runner.run_all, R.facts["regions"], tools.S.work / "prowler",
-                             4, min(600, prowler_budget), min(1500, prowler_budget), role_arn, EXTERNAL_ID)
-            try:
-                R.prowler_results = pr.result(timeout=prowler_budget * 2 + 120)
-            except Exception as e:  # noqa: BLE001
-                log.exception("prowler phase failed")
-                R.error = f"prowler: {e}"
-            tools.S.iam_sim = sim.result()
-            try:
-                tools.S.native, tools.S.coverage = nat.result()
-            except Exception as e:  # noqa: BLE001
-                log.exception("security service findings failed")
-                R.error = (R.error + f"; security services: {e}").strip("; ")
-            try:
-                tools.S.trail, tools.S.trail_coverage = trl.result()
-            except Exception as e:  # noqa: BLE001
-                log.exception("cloudtrail lookup failed")
-                R.error = (R.error + f"; cloudtrail lookup: {e}").strip("; ")
-        (tools.S.work / "iam_simulation.json").write_text(json.dumps(tools.S.iam_sim, indent=1, default=str))
-        tools.S.findings = prowler_runner.load_findings(tools.S.work / "prowler")
-        tools.S.consolidated = native_findings.consolidate(tools.S.native, tools.S.findings)
-        for name, data in (("security_services_findings.json", tools.S.native),
-                           ("security_services_coverage.json", tools.S.coverage),
-                           ("consolidated_by_resource.json", tools.S.consolidated),
-                           ("cloudtrail_traces.json", tools.S.trail)):
-            (tools.S.work / name).write_text(json.dumps(data, indent=1, default=str))
+        _collect(sess, cp, role_arn)
+        S = tools.S
+        (S.work / "iam_simulation.json").write_text(json.dumps(S.iam_sim, indent=1, default=str))
+        S.findings = prowler_runner.load_findings(S.work / "prowler")
+        S.consolidated = native_findings.consolidate(S.native, S.findings)
+        for name, data in (("security_services_findings.json", S.native),
+                           ("security_services_coverage.json", S.coverage),
+                           ("consolidated_by_resource.json", S.consolidated),
+                           ("cloudtrail_traces.json", S.trail)):
+            (S.work / name).write_text(json.dumps(data, indent=1, default=str))
         R.phase("Prowler, security services, IAM simulation, CloudTrail (in parallel)")
-        tools.S.findex = history.findings_index(tools.S.findings, tools.S.native)
-        tools.S.regions = R.facts["regions"]
-        tools.S.run_id = R.run_id
+        S.findex = history.findings_index(S.findings, S.native)
+        S.regions = R.facts["regions"]
+        S.run_id = R.run_id
         try:
-            tools.S.prev = history.load_previous(hub.client("s3"), BUCKET, R.facts["account_id"], R.run_id)
-            log.info("previous scan: %s", (tools.S.prev or {}).get("run_id", "none"))
+            S.prev = history.load_previous(s3, BUCKET, acct, R.run_id)
+            log.info("previous scan: %s", (S.prev or {}).get("run_id", "none"))
         except Exception:  # noqa: BLE001
             log.exception("could not read the previous scan")
         log.info("prowler findings=%d service findings=%d resources=%d principals simulated=%d",
-                 len(tools.S.findings), len(tools.S.native), len(tools.S.consolidated), len(tools.S.iam_sim))
+                 len(S.findings), len(S.native), len(S.consolidated), len(S.iam_sim))
 
-        agent = build_agent(system_prompt, R.thinking)
-        R.agent = agent
-        result = agent(task_message())
+        result = _run_agent(system_prompt, cp)
         R.phase("AI analysis and report writing (Bedrock)")
-        if not tools.S.sections:
-            tools.S.sections[2] = {"title": "Executive summary",
-                                   "html": "<pre>" + guard.redact(str(result))[:50000] + "</pre>"}
+        if not S.sections:
+            S.sections[2] = {"title": "Executive summary",
+                             "html": "<pre>" + guard.redact(str(result))[:50000] + "</pre>"}
         R.status = "COMPLETED"
     except Exception as e:  # noqa: BLE001
         log.exception("run failed")
         R.status = "PARTIAL" if tools.S.sections else "FAILED"
         R.error = (R.error + f"; {type(e).__name__}: {e}").strip("; ")[:500]
+    if cp:
+        try:
+            if R.status == "COMPLETED":
+                cp.meta["completed"] = True
+            cp.meta.setdefault("history", [{}])[-1].update(
+                {"ended": dt.datetime.now(dt.timezone.utc).isoformat(), "status": R.status, "error": R.error[:300]})
+            cp.save_meta()
+        except Exception:  # noqa: BLE001
+            log.exception("could not update the checkpoint")
     upload_and_notify()
     return 0 if R.status == "COMPLETED" else 1
 
