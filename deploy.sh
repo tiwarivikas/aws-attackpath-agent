@@ -380,6 +380,43 @@ deploy_member_role() {
   fi
 }
 
+# ---------- SNS email confirmation ----------
+pending_subs() {
+  aws sns list-subscriptions-by-topic --topic-arn "$(stack_out TopicArn)" \
+    --query "Subscriptions[?SubscriptionArn=='PendingConfirmation'] | length(@)" --output text 2>/dev/null || echo 0
+}
+email_box() { # email_box "line" ...
+  local w=66 l
+  printf '%s\n' "${Y}╔$(printf '═%.0s' $(seq 1 $w))╗${N}"
+  for l in "$@"; do printf "${Y}║${N} %-*s ${Y}║${N}\n" $((w - 2)) "$l"; done
+  printf '%s\n' "${Y}╚$(printf '═%.0s' $(seq 1 $w))╝${N}"
+}
+confirm_email_now() {
+  local email; email=$(stack_param NotificationEmail)
+  [ "$(pending_subs)" = 0 ] && { ok "report emails go to $email (subscription confirmed)"; return 0; }
+  echo
+  email_box "ACTION NEEDED: confirm the report email" \
+    "" \
+    "1. Open the inbox of $email" \
+    "2. Find the email 'AWS Notification - Subscription Confirmation'" \
+    "   (check spam or junk too)" \
+    "3. Click 'Confirm subscription'" \
+    "" \
+    "Without this click, no report email will arrive." \
+    "The scan still runs, and reports are still saved in S3."
+  [ "${NONINTERACTIVE:-0}" = 1 ] && return 0
+  echo "  Waiting for the click (up to 10 minutes). Press Enter to skip waiting."
+  local i
+  for i in $(seq 1 60); do
+    if [ "$(pending_subs)" = 0 ]; then echo; ok "email confirmed. Report emails will reach $email"; return 0; fi
+    if read -r -t 10 _ <"$TTY"; then break; fi
+    printf '.'
+  done
+  echo
+  warn "not confirmed yet. Click the link any time before the scan ends (1-4 hours)."
+  warn "Lost the email? Run ./deploy.sh, choose Reconfigure, and keep the same address to get a new one."
+}
+
 # ---------- 3. deploy the stack ----------
 if [ "$MODE" != run ]; then
   info "Deploying stack $STACK (2-4 minutes)"
@@ -395,6 +432,9 @@ if [ "$MODE" != run ]; then
       "ExcludeAccounts=${EXCLUDE_ACCOUNTS:-}" "MaxConcurrency=${MAX_CONCURRENCY:-3}" \
       "NotifyEachAccount=${NOTIFY_EACH:-false}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
   ok "stack ready"
+  if [ "$(pending_subs)" != 0 ]; then
+    ok "AWS has sent a confirmation email to $EMAIL. Please check your inbox now."
+  fi
   if [ "$ORG_MODE" = true ]; then deploy_member_role; fi
 fi
 
@@ -452,7 +492,7 @@ fi
 
 # ---------- 6. summary ----------
 echo
-echo "${B}Done. You can close CloudShell now.${N}"
+echo "${B}Setup complete.${N}"
 echo
 [ "${STARTED:-0}" = 1 ] && echo "  Scan      : running. It takes 1-4 hours and stops by itself."
 if [ "${STARTED:-0}" = org ]; then
@@ -464,8 +504,9 @@ echo "  Schedule  : $(stack_out ScheduleSummary)"
 echo "  Reports   : s3://$BUCKET/reports/$ACCOUNT/<run-id>/report.html"
 echo "  Console   : $(stack_out ReportsConsoleUrl)"
 echo "  Email     : $(stack_param NotificationEmail)"
-SUBS=$(aws sns list-subscriptions-by-topic --topic-arn "$(stack_out TopicArn)" --query "Subscriptions[?SubscriptionArn=='PendingConfirmation'] | length(@)" --output text 2>/dev/null || echo 0)
-[ "$SUBS" != 0 ] && warn "confirm the subscription email from AWS Notifications, or the report email will not arrive"
 echo "  Live logs : aws logs tail $LOGGROUP --follow --region $REGION"
 echo "  Run now   : ./run-now.sh   (any time, does not change the schedule)"
 echo "  Change it : ./deploy.sh   Remove it: ./destroy.sh"
+confirm_email_now
+echo
+echo "${B}Done. You can close CloudShell now.${N} The scan runs on its own and emails you when the report is ready."

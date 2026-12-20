@@ -4,6 +4,25 @@ A read-only security assessment that runs in your own AWS account. It runs Prowl
 
 The output is one self-contained HTML report in your S3 bucket, plus an email when it is ready.
 
+> [!IMPORTANT]
+> **Steps for users (about 10 minutes of your time, then the scan runs by itself)**
+>
+> 1. **Sign in** to the AWS console of the account to scan, with an admin role (needed once, to create the stack). Pick the Region, for example Asia Pacific (Mumbai).
+> 2. **Turn on the Bedrock model** if it is not on yet: Amazon Bedrock → Model access → Anthropic Claude Opus.
+> 3. **Open AWS CloudShell** (the `>_` icon at the top of the console) and run:
+>    ```bash
+>    git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
+>    ```
+> 4. **Answer the questions:** confirm the account, your email, how often to scan (once, daily, weekly, monthly), and whether to get prompt updates from GitHub.
+> 5. **Confirm the email.** AWS sends "AWS Notification - Subscription Confirmation" to your address. Click **Confirm subscription**, or no report email will arrive. Check spam too. The script waits for this click and tells you when it is done.
+> 6. **Close CloudShell.** The first scan has already started. It takes 1 to 4 hours and stops by itself.
+> 7. **Open the report** from the link in the email (sign in to the AWS console first). Each later scan also shows what changed, and `dashboard.html` shows the trend.
+>
+> Scan again any time: `./run-now.sh`. Change email or schedule: `./deploy.sh`. Remove everything: `./destroy.sh`.
+
+> [!NOTE]
+> The scan is **read-only**. It never changes anything in your account. All code that runs is in this repository and is built inside your account; no prebuilt image is used.
+
 ## Run it
 
 Open **AWS CloudShell** in the account and Region you want to assess, then run:
