@@ -11,7 +11,7 @@
 # CloudShell can be closed as soon as the script prints the report location.
 #
 # Every answer can be preset with an env var (EMAIL, SCHEDULE, SCHEDULE_HOUR, TIMEZONE,
-# PROMPT_SOURCE, MODEL_ID, SCAN_REGIONS, SUBNET_IDS, VPC_ID, ASSIGN_PUBLIC_IP, and for an
+# PROMPT_SOURCE, INFERENCE_SCOPE=global|regional, MODEL_ID, SCAN_REGIONS, SUBNET_IDS, VPC_ID, ASSIGN_PUBLIC_IP, and for an
 # Organization: SCOPE=org, TARGET_OUS, TARGET_ACCOUNTS, EXCLUDE_ACCOUNTS, MAX_CONCURRENCY).
 # NONINTERACTIVE=1 takes the presets or defaults without asking.
 set -euo pipefail
@@ -21,6 +21,7 @@ STACK="${STACK_NAME:-attackpath-agent}"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
 [ -n "$REGION" ] || { echo "Set AWS_REGION first, for example: export AWS_REGION=ap-south-1" >&2; exit 1; }
 export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
+USER_MODEL_ID="${MODEL_ID:-}"  # an explicit MODEL_ID skips automatic model choice
 
 B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; RD=$'\e[31m'; N=$'\e[0m'
 info() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
@@ -95,6 +96,7 @@ case "$STATUS" in
     info "Found an existing deployment ($STATUS)"
     echo "  Email    : $(stack_param NotificationEmail)"
     echo "  Schedule : $(stack_out ScheduleSummary)"
+    echo "  Model    : $(stack_param ModelId) ($(stack_param InferenceScope) inference)"
     echo "  Prompt   : $(stack_param PromptSource) $( [ "$(stack_param PromptSource)" = github ] && stack_param PromptRepo )"
     echo "  Reports  : s3://$(stack_out ReportBucket)/reports/"
     if [ "$(stack_param OrgMode)" = true ]; then
@@ -119,7 +121,7 @@ case "$STATUS" in
     SCHEDULE_HOUR=${SCHEDULE_HOUR:-$(stack_param ScheduleHour)}
     TIMEZONE=${TIMEZONE:-$(stack_param ScheduleTimezone)}
     PREV_PROMPT_SOURCE=$(stack_param PromptSource)
-    MODEL_ID=${MODEL_ID:-$(stack_param ModelId)}
+    INFERENCE_SCOPE=${INFERENCE_SCOPE:-$(stack_param InferenceScope)}
     BEDROCK_REGION=${BEDROCK_REGION:-$(stack_param BedrockRegion)}
     SCAN_REGIONS=${SCAN_REGIONS:-$(stack_param ScanRegions)}
     VPC_ID=${VPC_ID:-$(stack_param VpcId)}
@@ -250,32 +252,68 @@ if [ "$MODE" != run ]; then
   fi
 fi
 
-if [ "$MODE" = new ] || [ "$MODE" = update ]; then
-  info "Model"
-  if [ -z "${MODEL_ID:-}" ]; then
-    mapfile -t PROFILES < <(aws bedrock list-inference-profiles --region "${BEDROCK_REGION:-$REGION}" \
-      --query "inferenceProfileSummaries[?contains(inferenceProfileId,'opus')].inferenceProfileId" \
-      --output text 2>/dev/null | tr '\t' '\n' | grep . | sort -r || true)
-    if [ "${#PROFILES[@]}" -gt 0 ]; then
-      # Prefer the newest Opus; the list is sorted so newer versions come first.
-      PICK=1
-      for i in "${!PROFILES[@]}"; do [[ "${PROFILES[$i]}" == *opus-5-5* ]] && { PICK=$((i+1)); break; }; done
-      choose MODEL_ID "Bedrock model (inference profile)" "$PICK" "${PROFILES[@]}"
-    else
-      ask MODEL_ID "Bedrock model or inference profile ID (none found automatically)" ""
-    fi
-  fi
-  [ -n "$MODEL_ID" ] || die "a Bedrock model ID is needed"
-  printf '  Testing Bedrock access to %s ... ' "$MODEL_ID"
-  if aws bedrock-runtime converse --region "${BEDROCK_REGION:-$REGION}" --model-id "$MODEL_ID" \
-      --messages '[{"role":"user","content":[{"text":"Reply with OK"}]}]' \
-      --inference-config '{"maxTokens":5}' >/dev/null 2>"${TMPDIR:-/tmp}/bedrock.err"; then
-    echo "${G}ok${N}"
-  else
-    echo "${RD}failed${N}"; cat "${TMPDIR:-/tmp}/bedrock.err" >&2
-    die "enable access to this model in the Bedrock console (Model access), or set MODEL_ID / BEDROCK_REGION"
-  fi
+if [ "$MODE" != run ]; then
+  info "AI model (Amazon Bedrock)"
+  echo "  Where may Bedrock process the scan data (findings and settings, never secrets)?"
+  echo "    Global   - any AWS Region worldwide; newest models, best capacity"
+  echo "    In-Region - only inside this Region's geography (for example India for ap-south-1)"
+  local_def=1; [ "${INFERENCE_SCOPE:-}" = regional ] && local_def=2
+  choose SCOPE_PICK "Inference location" "$local_def" "Global (default)" "In-Region only (data stays in this geography)"
+  case "$SCOPE_PICK" in Global*) INFERENCE_SCOPE=global ;; *) INFERENCE_SCOPE=regional ;; esac
 
+  if [ -n "${USER_MODEL_ID:-}" ]; then
+    MODEL_ID=$USER_MODEL_ID; CANDIDATES=("$MODEL_ID")
+  else
+    # Best model first: newest Opus, then newest Sonnet, for the chosen location.
+    mapfile -t CANDIDATES < <(aws bedrock list-inference-profiles --region "${BEDROCK_REGION:-$REGION}" \
+        --query "inferenceProfileSummaries[?status=='ACTIVE'].inferenceProfileId" --output text 2>/dev/null \
+      | tr '\t' '\n' | python3 -c '
+import re, sys
+scope = sys.argv[1]
+rows = []
+for pid in (l.strip() for l in sys.stdin):
+    m = re.match(r"^([a-z]+)\.anthropic\.claude-(opus|sonnet)-(\d+)(?:-(\d+))?(?:-\d{8})?(?:-v\d+(?::\d+)?)?$", pid)
+    if not m:
+        continue
+    geo, family, major, minor = m.group(1), m.group(2), int(m.group(3)), int(m.group(4) or 0)
+    if minor > 9:  # a date, not a version
+        minor = 0
+    if (scope == "global") != (geo == "global"):
+        continue
+    rows.append(((family == "opus"), major, minor, pid))
+for r in sorted(rows, reverse=True):
+    print(r[3])
+' "$INFERENCE_SCOPE")
+  fi
+  [ "${#CANDIDATES[@]}" -gt 0 ] || die "no Claude Opus or Sonnet inference profile for '$INFERENCE_SCOPE' in ${BEDROCK_REGION:-$REGION}. Try the other inference location, or set MODEL_ID."
+
+  # Bedrock turns a model on by itself on first use (Opus 4.7 and later need no form),
+  # so this one tiny call is the only "enable" step. It also proves this account can use it.
+  MODEL_ID=""
+  for c in "${CANDIDATES[@]}"; do
+    printf '  Trying %s ... ' "$c"
+    if aws bedrock-runtime converse --region "${BEDROCK_REGION:-$REGION}" --model-id "$c" \
+        --messages '[{"role":"user","content":[{"text":"Reply with OK"}]}]' \
+        --inference-config '{"maxTokens":5}' >/dev/null 2>"${TMPDIR:-/tmp}/bedrock.err"; then
+      echo "${G}ok${N}"; MODEL_ID=$c; break
+    fi
+    echo "${Y}not available${N} ($(head -c 160 "${TMPDIR:-/tmp}/bedrock.err" | tr '\n' ' '))"
+  done
+  [ -n "$MODEL_ID" ] || die "no model worked. The person running setup needs bedrock:InvokeModel and aws-marketplace:Subscribe once, and the account needs a valid payment method."
+  if [ "$MODEL_ID" != "${CANDIDATES[0]}" ]; then
+    warn "using $MODEL_ID because ${CANDIDATES[0]} did not answer"
+  fi
+  if [ "$INFERENCE_SCOPE" = regional ]; then
+    BEST_GLOBAL=$(aws bedrock list-inference-profiles --region "${BEDROCK_REGION:-$REGION}" \
+      --query "inferenceProfileSummaries[?starts_with(inferenceProfileId,'global.anthropic.claude-opus')].inferenceProfileId" \
+      --output text 2>/dev/null | tr '\t' '\n' | sort -V | tail -1)
+    ok "in-Region model: $MODEL_ID${BEST_GLOBAL:+ (newest Global model is $BEST_GLOBAL)}"
+  else
+    ok "model: $MODEL_ID"
+  fi
+fi
+
+if [ "$MODE" = new ] || [ "$MODE" = update ]; then
   info "Scope"
   ask SCAN_REGIONS 'Regions to scan ("auto" = every enabled Region that has resources)' "${SCAN_REGIONS:-auto}"
 
@@ -425,7 +463,7 @@ if [ "$MODE" != run ]; then
     --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset --tags app=attackpath-agent \
     --parameter-overrides \
       "NotificationEmail=$EMAIL" "Schedule=$SCHED_PARAM" "ScheduleHour=${SCHEDULE_HOUR:-2}" \
-      "ScheduleTimezone=${TIMEZONE:-Asia/Kolkata}" "ModelId=$MODEL_ID" "BedrockRegion=${BEDROCK_REGION:-}" \
+      "ScheduleTimezone=${TIMEZONE:-Asia/Kolkata}" "ModelId=$MODEL_ID" "InferenceScope=${INFERENCE_SCOPE:-global}" "BedrockRegion=${BEDROCK_REGION:-}" \
       "ScanRegions=${SCAN_REGIONS:-auto}" "PromptSource=$PROMPT_SOURCE" "PromptRepo=$GH_REPO" "PromptRef=$GH_REF" \
       "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" "AssignPublicIp=${ASSIGN_PUBLIC_IP:-ENABLED}" \
       "OrgMode=$ORG_MODE" "TargetOUs=${TARGET_OUS:-}" "TargetAccounts=${TARGET_ACCOUNTS:-}" \

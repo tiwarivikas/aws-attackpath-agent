@@ -8,15 +8,16 @@ The output is one self-contained HTML report in your S3 bucket, plus an email wh
 > **Steps for users (about 10 minutes of your time, then the scan runs by itself)**
 >
 > 1. **Sign in** to the AWS console of the account to scan, with an admin role (needed once, to create the stack). Pick the Region, for example Asia Pacific (Mumbai).
-> 2. **Turn on the Bedrock model** if it is not on yet: Amazon Bedrock → Model access → Anthropic Claude Opus.
-> 3. **Open AWS CloudShell** (the `>_` icon at the top of the console) and run:
+> 2. **Open AWS CloudShell** (the `>_` icon at the top of the console) and run:
 >    ```bash
 >    git clone https://github.com/tiwarivikas/aws-attackpath-agent && cd aws-attackpath-agent && ./deploy.sh
 >    ```
-> 4. **Answer the questions:** confirm the account, your email, how often to scan (once, daily, weekly, monthly), and whether to get prompt updates from GitHub.
-> 5. **Confirm the email.** AWS sends "AWS Notification - Subscription Confirmation" to your address. Click **Confirm subscription**, or no report email will arrive. Check spam too. The script waits for this click and tells you when it is done.
-> 6. **Close CloudShell.** The first scan has already started. It takes 1 to 4 hours and stops by itself.
-> 7. **Open the report** from the link in the email (sign in to the AWS console first). Each later scan also shows what changed, and `dashboard.html` shows the trend.
+> 3. **Answer the questions:** confirm the account, your email, how often to scan (once, daily, weekly, monthly), where Bedrock may process the data (Global, or In-Region only), and whether to get prompt updates from GitHub.
+> 4. **Confirm the email.** AWS sends "AWS Notification - Subscription Confirmation" to your address. Click **Confirm subscription**, or no report email will arrive. Check spam too. The script waits for this click and tells you when it is done.
+> 5. **Close CloudShell.** The first scan has already started. It takes 1 to 4 hours and stops by itself.
+> 6. **Open the report** from the link in the email (sign in to the AWS console first). Each later scan also shows what changed, and `dashboard.html` shows the trend.
+>
+> No need to turn on the Bedrock model first: setup picks the best model and turns it on with one small test call.
 >
 > Scan again any time: `./run-now.sh`. Change email or schedule: `./deploy.sh`. Remove everything: `./destroy.sh`.
 
@@ -40,13 +41,25 @@ The script asks for:
 | Schedule | once / daily / weekly (Sun) / monthly (1st) |
 | Time zone and hour | Asia/Kolkata, 02:00 |
 | Pull the latest prompt from GitHub before each scan? | no (links to the prompt to review) |
-| Bedrock model | newest Opus inference profile found |
+| Where Bedrock may process data | Global (newest model), or In-Region only |
+| Bedrock model | picked for you: newest Opus available for that choice, then Sonnet |
 | Regions | `auto` = enabled Regions that have resources |
 | Network | default VPC public subnets |
 
 The scan then runs on Fargate. **You can close CloudShell** as soon as the script prints the report location. The scan takes 1 to 4 hours. The task stops by itself when the report is uploaded, and a hard time limit (`MaxRuntimeMinutes`, default 240) stops it in any case.
 
 Confirm the "AWS Notification - Subscription Confirmation" email once, or the report email will not arrive.
+
+## Choosing the AI model and where it runs
+
+Setup asks where Amazon Bedrock may process the scan data. The data is findings and settings; secrets are never read.
+
+| Choice | Profile | Example in ap-south-1 (Dec 2026) |
+|---|---|---|
+| Global (default) | `global.*` | `global.anthropic.claude-opus-5-5` |
+| In-Region only | the geography's profile, for example `in.*` for India | `in.anthropic.claude-opus-5` |
+
+Setup lists the active inference profiles for that choice, ranks them (newest Opus first, then newest Sonnet), and makes one tiny test call to each until one answers. That call also turns the model on: Bedrock enables models on first use, and Claude Opus 4.7 and later need no use-case form. The person running setup needs `bedrock:InvokeModel` and, the first time, `aws-marketplace:Subscribe`. Set `MODEL_ID=...` to pick a model yourself, and run `./deploy.sh` → Reconfigure to change the choice later.
 
 ## Scan several accounts in an AWS Organization
 

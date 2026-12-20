@@ -24,6 +24,11 @@ Parameters:
   ModelId:
     Type: String
     Description: Bedrock model or inference profile ID.
+  InferenceScope:
+    Type: String
+    AllowedValues: [global, regional]
+    Default: global
+    Description: global = Bedrock may process anywhere; regional = only inside this Region's geography.
   BedrockRegion:
     Type: String
     Default: ""
@@ -463,6 +468,7 @@ Resources:
             - { Name: REPORT_BUCKET, Value: !Ref ReportBucket }
             - { Name: TOPIC_ARN, Value: !Ref Topic }
             - { Name: MODEL_ID, Value: !Ref ModelId }
+            - { Name: INFERENCE_SCOPE, Value: !Ref InferenceScope }
             - { Name: BEDROCK_REGION, Value: !If [BedrockInStackRegion, !Ref AWS::Region, !Ref BedrockRegion] }
             - { Name: THINKING_BUDGET, Value: !Ref ThinkingBudget }
             - { Name: MAX_RUNTIME_MINUTES, Value: !Ref MaxRuntimeMinutes }
