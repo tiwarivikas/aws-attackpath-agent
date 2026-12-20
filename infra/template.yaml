@@ -807,6 +807,14 @@ Outputs:
   TopicArn: { Value: !Ref Topic }
   LogGroup: { Value: !Ref LogGroup }
   TaskRoleArn: { Value: !GetAtt TaskRole.Arn }
+  RunNowCommand:
+    Description: Paste into CloudShell to start a scan now. It does not change the schedule.
+    Value: !If
+      - IsOrg
+      - !Sub "aws stepfunctions start-execution --region ${AWS::Region} --state-machine-arn ${OrgScan} --input '{}'"
+      - !Sub
+        - "aws ecs run-task --region ${AWS::Region} --cluster ${Cluster} --task-definition ${TaskDefinition} --launch-type FARGATE --network-configuration 'awsvpcConfiguration={subnets=[${Subnets}],securityGroups=[${SecurityGroup}],assignPublicIp=${AssignPublicIp}}'"
+        - Subnets: !Join [",", !Ref SubnetIds]
   OrgStateMachineArn:
     Condition: IsOrg
     Value: !Ref OrgScan

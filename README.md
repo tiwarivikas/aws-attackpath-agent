@@ -87,6 +87,19 @@ Fix first
 
 In Organization mode, one email lists the average score, cross-account paths, and the weakest accounts with their trend.
 
+## Run a scan now
+
+The first scan starts as soon as `./deploy.sh` finishes, even when a schedule is set (`NO_RUN=1` skips it). To start another scan at any time, without changing the schedule:
+
+```bash
+./run-now.sh                                      # same scope as the deployment
+./run-now.sh --follow                             # and watch the live log (Ctrl-C stops watching only)
+./run-now.sh --accounts 111122223333,444455556666 # Organization mode: only these accounts
+./run-now.sh --ous ou-ab12-xxxxxxxx --exclude 777788889999
+```
+
+Without the repo, copy the `RunNowCommand` output of the stack (CloudFormation console → stack `attackpath-agent` → Outputs) into CloudShell.
+
 ## Run it again or change it
 
 Run `./deploy.sh` again. It finds the existing stack and offers to:

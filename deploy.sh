@@ -399,13 +399,8 @@ if [ "$MODE" != run ]; then
 fi
 
 BUCKET=$(stack_out ReportBucket)
-CLUSTER=$(stack_out ClusterName)
-TASKDEF=$(stack_out TaskDefinitionArn)
-SG=$(stack_out SecurityGroupId)
 PROJECT=$(stack_out BuildProject)
 LOGGROUP=$(stack_out LogGroup)
-SUBNETS=$(stack_param SubnetIds)
-PUBIP=$(stack_param AssignPublicIp)
 
 # ---------- 4. build the image from this folder ----------
 NEED_BUILD=0
@@ -439,24 +434,20 @@ PY
 fi
 
 # ---------- 5. run now ----------
-RUN_NOW=y
-if [ "$MODE" = reconfigure ]; then RUN_NOW=n; fi
+# A new deployment (or a code update) always starts its first scan right away, even
+# when a schedule is set, so results do not wait for the next scheduled time.
+# Set NO_RUN=1 to skip. Later, ./run-now.sh starts an extra scan at any time.
 if [ "$(stack_param OrgMode)" = true ]; then ORG_MODE=true; fi
-if [ "$ORG_MODE" = true ] && { [ "$MODE" = run ] || yesno "Start an Organization scan now?" "$RUN_NOW"; }; then
-  info "Starting the Organization scan (Step Functions)"
-  EXEC=$(aws stepfunctions start-execution --state-machine-arn "$(stack_out OrgStateMachineArn)" --input '{}' \
-    --query executionArn --output text)
-  ok "started. Progress: https://console.aws.amazon.com/states/home?region=$REGION#/v2/executions/details/$EXEC"
-  STARTED=org
-elif [ "$ORG_MODE" != true ] && { [ "$MODE" = run ] || yesno "Start a scan now?" "$RUN_NOW"; }; then
-  info "Starting the scan on Fargate"
-  TASK=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASKDEF" --launch-type FARGATE --count 1 \
-    --started-by deploy.sh \
-    --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SG],assignPublicIp=$PUBIP}" \
-    --query 'tasks[0].taskArn' --output text)
-  [ -n "$TASK" ] && [ "$TASK" != None ] || die "could not start the task"
-  ok "task ${TASK##*/} started"
-  STARTED=1
+START=0
+case "$MODE" in
+  new|update|run) START=1 ;;
+  reconfigure) if yesno "Start a scan now as well?" "n"; then START=1; fi ;;
+esac
+[ "${NO_RUN:-0}" = 1 ] && START=0
+if [ "$START" = 1 ]; then
+  info "Starting the first scan now"
+  ./run-now.sh | while IFS= read -r l; do echo "  $l"; done
+  if [ "$ORG_MODE" = true ]; then STARTED=org; else STARTED=1; fi
 fi
 
 # ---------- 6. summary ----------
@@ -467,9 +458,7 @@ echo
 if [ "${STARTED:-0}" = org ]; then
   echo "  Scan      : running, ${MAX_CONCURRENCY:-$(stack_param MaxConcurrency)} accounts at a time. Each takes 1-4 hours; tasks stop by themselves."
   echo "  Org report: s3://$BUCKET/org-reports/<run-id>/index.html (one email when all accounts are done)"
-  echo "  One-off run on other accounts or OUs (overrides the saved scope for that run):"
-  echo "    aws stepfunctions start-execution --state-machine-arn $(stack_out OrgStateMachineArn) \\"
-  echo "      --input '{\"accounts\":[\"111122223333\"],\"ous\":[],\"exclude\":[]}'"
+  echo "  One-off run on other accounts or OUs: ./run-now.sh --accounts 111122223333 --ous ou-xxxx-xxxxxxxx"
 fi
 echo "  Schedule  : $(stack_out ScheduleSummary)"
 echo "  Reports   : s3://$BUCKET/reports/$ACCOUNT/<run-id>/report.html"
@@ -478,4 +467,5 @@ echo "  Email     : $(stack_param NotificationEmail)"
 SUBS=$(aws sns list-subscriptions-by-topic --topic-arn "$(stack_out TopicArn)" --query "Subscriptions[?SubscriptionArn=='PendingConfirmation'] | length(@)" --output text 2>/dev/null || echo 0)
 [ "$SUBS" != 0 ] && warn "confirm the subscription email from AWS Notifications, or the report email will not arrive"
 echo "  Live logs : aws logs tail $LOGGROUP --follow --region $REGION"
+echo "  Run now   : ./run-now.sh   (any time, does not change the schedule)"
 echo "  Change it : ./deploy.sh   Remove it: ./destroy.sh"
