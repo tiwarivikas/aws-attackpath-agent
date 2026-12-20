@@ -60,6 +60,33 @@ aws stepfunctions start-execution --state-machine-arn <OrgStateMachineArn> \
   --input '{"accounts":["111122223333"],"ous":["ou-ab12-xxxxxxxx"],"exclude":["444455556666"]}'
 ```
 
+## The report-ready email
+
+SNS sends plain text, so the email uses colour emojis for severity. No SES or domain setup is needed. The subject stays ASCII, because SNS requires that.
+
+```
+Subject: [AttackPath] CRITICAL: 111122223333 readiness 52/100 (D), 2 critical paths
+
+🔴 CRITICAL   Security Readiness 52/100 🟠 D Weak
+▼ -6 since last scan (Worse)
+──────────────────────────────────────────────
+Critical attack paths   2
+🔴 Critical 3   🟠 High 7   🟡 Medium 12   🔵 Low 4
+Incident readiness      9/15
+Since last scan         ✅ 4 fixed   🆕 2 new
+
+Fix first
+ 1. 🔴 Public ALB alb-web to EC2 (IMDSv1) to admin role
+ 2. 🔴 Access key older than 90 days (user/ci-bot)
+ 3. 🟠 SSH open to the internet (sg-0abc)
+
+📄 Report: https://s3.console.aws.amazon.com/...
+📈 Trends: https://s3.console.aws.amazon.com/...
+⏱  142 min · Bedrock 2,480,312 in / 318,904 out tokens · approx. $16.59
+```
+
+In Organization mode, one email lists the average score, cross-account paths, and the weakest accounts with their trend.
+
 ## Run it again or change it
 
 Run `./deploy.sh` again. It finds the existing stack and offers to:

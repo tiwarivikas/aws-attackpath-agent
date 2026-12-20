@@ -16,7 +16,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from agent import cost, guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
+from agent import cost, email_text, guard, history, inventory, score, native_findings, prompt_loader, prowler_runner, report, tools, trail_events
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
 for noisy in ("botocore", "urllib3", "strands"):
@@ -176,35 +176,17 @@ def upload_and_notify() -> None:
         R.error = (R.error + f"; upload failed: {e}").strip("; ")
     s = tools.S.summary
     sc = score.compute(s, tools.S.paths)
-    console = f"https://s3.console.aws.amazon.com/s3/buckets/{BUCKET}?prefix={prefix}&region={REGION}"
-    lines = [
-        f"Status: {R.status}" + (f" ({R.error})" if R.error else ""),
-        f"Account: {acct} {R.facts.get('alias', '')}",
-        f"Run: {R.run_id}  ({round((time.time() - R.started) / 60)} min)",
-        "",
-        f"Security Readiness Score: {sc['score']}/100 ({sc['grade']}, {sc['label']})"
-        + (f"  {'+' if change_sum['score_delta'] >= 0 else ''}{change_sum['score_delta']} since last scan: "
-           f"{change_sum['verdict']} ({change_sum['fixed']} fixed, {change_sum['new']} new)" if change_sum else "  (first scan)"),
-        f"Critical: {s.get('critical', '-')}  High: {s.get('high', '-')}  Medium: {s.get('medium', '-')}  "
-        f"Low: {s.get('low', '-')}  Critical attack paths: {s.get('critical_paths', '-')}",
-        f"Incident readiness: {str(s['readiness_score']) + '/15' if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else '-'}",
-        f"Signs of existing compromise: {'YES - read section 2 first' if s.get('compromise_signs') else 'none found'}",
-        s.get("headline", ""),
-        "",
-        f"Report: s3://{BUCKET}/{prefix}report.html",
-        f"Open in console (sign in first): {console}",
-        f"Trends dashboard: s3://{BUCKET}/reports/{acct}/dashboard.html",
-        f"Run: {round(total_s / 60)} min, Bedrock {usage.get('input', 0):,} input / {usage.get('output', 0):,} output tokens, "
-        f"approx. ${stats['cost']['total_usd']:,.2f}",
-        f"Prompt used: {R.prompt_meta.get('source')} {R.prompt_meta.get('url') or R.prompt_meta.get('sha', '')}",
-    ]
+    links = {"report": f"https://s3.console.aws.amazon.com/s3/object/{BUCKET}?prefix={prefix}report.html&region={REGION}",
+             "dashboard": f"https://s3.console.aws.amazon.com/s3/object/{BUCKET}?prefix=reports/{acct}/dashboard.html&region={REGION}",
+             "prompt": R.prompt_meta.get("url") or ""}
+    subject = email_text.subject(acct, s, sc, R.status)
+    message = email_text.body(acct, R.facts.get("alias", ""), R.run_id, R.status, R.error, s, sc, change_sum,
+                              tools.S.paths, tools.S.findex, stats, links)
     if tools.S.learnings:
-        lines.append(f"Prompt improvement suggestions: {len(tools.S.learnings)} (learnings.md)")
-    subject = (f"[AttackPath] {acct}: readiness {sc['score']}/100 ({sc['grade']}), "
-               f"{s.get('critical_paths', '?')} critical paths")[:100]
+        message += f"\nPrompt improvement suggestions: {len(tools.S.learnings)} (learnings.md)"
     try:
         if TOPIC and NOTIFY:
-            boto3.client("sns", region_name=REGION).publish(TopicArn=TOPIC, Subject=subject, Message="\n".join(lines))
+            boto3.client("sns", region_name=REGION).publish(TopicArn=TOPIC, Subject=subject, Message=guard.redact(message))
     except Exception:  # noqa: BLE001
         log.exception("sns publish failed")
     log.info("REPORT s3://%s/%sreport.html", BUCKET, prefix)

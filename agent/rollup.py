@@ -274,23 +274,12 @@ def main() -> int:
                           ServerSideEncryption="aws:kms", ContentType="text/html")
     except Exception:  # noqa: BLE001
         log.exception("org dashboard failed")
-    crit = sum((a["summary"].get("critical_paths") or 0) for a in accounts.values())
-    threats = [k for k, a in accounts.items() if a["summary"].get("compromise_signs")]
-    missing = [k for k, a in accounts.items() if a["summary"].get("status") != "COMPLETED"]
-    msg = "\n".join([
-        f"Organization run {run_id}: {len(accounts)} accounts scanned, {len(plan.get('skipped', []))} skipped.",
-        f"Critical attack paths: {crit}. Cross-account paths: {len(paths)} "
-        f"({sum(1 for p in paths if p['risk'] == 'critical')} critical).",
-        f"Accounts with signs of compromise: {', '.join(threats) or 'none'}",
-        f"Accounts without a complete report: {', '.join(missing) or 'none'}",
-        "",
-        f"Summary: s3://{bucket}/{prefix}index.html",
-        f"Trends dashboard: s3://{bucket}/org-reports/dashboard.html",
-        f"Open in console (sign in first): https://s3.console.aws.amazon.com/s3/buckets/{bucket}?prefix={prefix}&region={region}",
-    ])
+    from agent import email_text
+    links = {"report": f"https://s3.console.aws.amazon.com/s3/object/{bucket}?prefix={prefix}index.html&region={region}",
+             "dashboard": f"https://s3.console.aws.amazon.com/s3/object/{bucket}?prefix=org-reports/dashboard.html&region={region}"}
+    subj, msg = email_text.org_body(run_id, accounts, paths, len(plan.get("skipped", [])), links)
     if ENV("TOPIC_ARN"):
-        sess.client("sns").publish(TopicArn=ENV("TOPIC_ARN"), Message=msg,
-                                   Subject=f"[AttackPath] Organization: {crit} critical paths in {len(accounts)} accounts"[:100])
+        sess.client("sns").publish(TopicArn=ENV("TOPIC_ARN"), Message=guard.redact(msg), Subject=subj)
     log.info("ORG REPORT s3://%s/%sindex.html", bucket, prefix)
     return 0
 
