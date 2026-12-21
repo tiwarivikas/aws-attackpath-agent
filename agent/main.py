@@ -36,7 +36,7 @@ PROMPT_CACHE = ENV("PROMPT_CACHE", "on").lower() != "off"
 EFFORT = ENV("THINKING_EFFORT", "high")  # for models with adaptive thinking
 MAX_TOKENS = int(ENV("MAX_TOKENS", "32000"))
 STACK = ENV("STACK_NAME", "attackpath-agent")
-MAX_BEDROCK_USD = float(ENV("MAX_BEDROCK_USD", "15"))
+MAX_BEDROCK_USD = max(15.0, float(ENV("MAX_BEDROCK_USD", "20")))  # minimum 15, default 20
 WORK = Path(ENV("WORK_DIR", "/work"))
 MODE = ENV("MODE", "scan")
 TARGET = ENV("TARGET_ACCOUNT_ID", "")

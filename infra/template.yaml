@@ -43,12 +43,12 @@ Parameters:
     Description: Thinking effort for models with adaptive thinking (Claude Opus 5 and later).
   MaxBedrockUSD:
     Type: Number
-    Default: 15
-    MinValue: 0
+    Default: 20
+    MinValue: 15
     Description: >-
-      Bedrock spend limit per account scan, in USD (all attempts of one scan together).
-      At 80% the agent is told to finish; at 100% the AI step stops and the report is written
-      with what is done. 0 = no limit.
+      Maximum Bedrock spend per account scan, in USD (all attempts of one scan together;
+      in an Organization scan, per account). At 80% the agent is told to finish; at 100% the
+      AI step stops and the report is written with what is done. Minimum 15.
   ImageTag:
     Type: String
     Default: latest

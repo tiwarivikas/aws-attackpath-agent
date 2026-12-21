@@ -295,7 +295,7 @@ Review the prompt: [prompts/assessment.md](prompts/assessment.md), [prompts/runt
 
 The agent uses Bedrock prompt caching. Each AI call re-sends the whole conversation, and cached tokens cost 5% of normal input. In a small test the input cost fell by more than half; the saving grows with longer runs, but it varies, so read the real numbers in each report's Run statistics. Set `PROMPT_CACHE=off` on the task to turn it off.
 
-**Budget.** Each account scan has a Bedrock budget (`MaxBedrockUSD`, default $15, asked at setup). It covers every attempt of one scan. At 80% the agent is told to stop investigating and finish; at 100% the AI step stops, the report is written with what is done, it is marked PARTIAL with "Bedrock budget reached", and the scan is not resumed (that would spend more). Prowler results and the full baseline are complete either way. `0` means no limit.
+**Budget.** Each account scan has a maximum Bedrock budget (`MaxBedrockUSD`), asked at setup: default $20, minimum $15, no upper limit. In an Organization scan it applies to each account. It covers every attempt of one scan. At 80% the agent is told to stop investigating and finish; at 100% the AI step stops, the report is written with what is done, it is marked PARTIAL with "Bedrock budget reached", and the scan is not resumed (that would spend more). Prowler results and the full baseline are complete either way. Change it any time with `./deploy.sh` → CHANGE settings.
 
 **Less data to the AI.** Of Prowler's checks, only those that matter for attack paths (IMDS, public access, IAM, secrets, logging, detection, WAF, snapshots and similar) reach the AI, grouped by check with their resources. Every other check is still listed in section 9 by code, and the AI sees only its counts.
 

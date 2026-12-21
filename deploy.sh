@@ -470,12 +470,24 @@ print(f"{name:<18} {star}{dim}{what} · {price}{n}")
   else
     ok "model: $MODEL_ID"
   fi
-  note "The AI step stops when a scan reaches this Bedrock spend; the report keeps what is done."
+  info "Budget"
+  note "Maximum Bedrock spend for one account scan (all retries of that scan together)."
+  note "At 80% the agent is told to finish; at 100% it stops and the report keeps what is done."
+  if [ "${ORG_MODE:-false}" = true ] || [ "$(stack_param OrgMode 2>/dev/null || true)" = true ]; then
+    note "In an Organization scan this limit applies to each account separately."
+  fi
+  budget_ok() { [[ "$1" =~ ^[0-9]+([.][0-9]{1,2})?$ ]] && awk -v v="$1" 'BEGIN { exit !(v >= 15) }'; }
+  if [ -n "${MAX_BEDROCK_USD:-}" ] && ! budget_ok "$MAX_BEDROCK_USD"; then
+    MAX_BEDROCK_USD=""   # an older deployment may have a lower or no limit
+  fi
   while :; do
-    ask MAX_BEDROCK_USD "Bedrock budget per account scan, in USD (0 = no limit)" "${MAX_BEDROCK_USD:-15}"
-    [[ "$MAX_BEDROCK_USD" =~ ^[0-9]+([.][0-9]+)?$ ]] && break
-    warn "enter a number, for example 15"; MAX_BEDROCK_USD=""
-    [ "${NONINTERACTIVE:-0}" = 1 ] && die "MAX_BEDROCK_USD must be a number"
+    ask MAX_BEDROCK_USD "Maximum Bedrock budget per account scan, in USD (minimum 15)" "${MAX_BEDROCK_USD:-20}"
+    if budget_ok "$MAX_BEDROCK_USD"; then
+      ok "budget: \$$MAX_BEDROCK_USD per account scan"
+      break
+    fi
+    warn "enter an amount of at least 15, for example 20"; MAX_BEDROCK_USD=""
+    [ "${NONINTERACTIVE:-0}" = 1 ] && die "MAX_BEDROCK_USD must be a number of at least 15"
   done
 fi
 
@@ -642,7 +654,7 @@ if [ "$MODE" != run ]; then
       "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" "AssignPublicIp=${ASSIGN_PUBLIC_IP:-ENABLED}" \
       "OrgMode=$ORG_MODE" "TargetOUs=${TARGET_OUS:-}" "TargetAccounts=${TARGET_ACCOUNTS:-}" \
       "ExcludeAccounts=${EXCLUDE_ACCOUNTS:-}" "MaxConcurrency=${MAX_CONCURRENCY:-3}" \
-      "NotifyEachAccount=${NOTIFY_EACH:-false}" "ImageTag=$IMAGE_TAG" "MaxBedrockUSD=${MAX_BEDROCK_USD:-15}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
+      "NotifyEachAccount=${NOTIFY_EACH:-false}" "ImageTag=$IMAGE_TAG" "MaxBedrockUSD=${MAX_BEDROCK_USD:-20}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
   ok "stack ready"
   if [ "$(pending_subs)" != 0 ]; then
     warn "AWS has sent a confirmation email to ${B}$EMAIL${N}. Check your inbox now."
