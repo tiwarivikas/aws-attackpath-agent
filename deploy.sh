@@ -404,12 +404,16 @@ for r in sorted(rows, reverse=True):  # newest Opus, Sonnet, then Ergo (older on
   # one does not answer in this account.
   family() { case "$1" in *opus*) echo opus ;; *ergo*) echo ergo ;; *) echo sonnet ;; esac; }
   SHOWN=(); LABELS=()
-  for c in "${CANDIDATES[@]}"; do
-    f=$(family "$c")
-    seen=0; for x in "${SHOWN[@]}"; do [ "$(family "$x")" = "$f" ] && seen=1; done
-    [ "$seen" = 1 ] && continue
-    SHOWN+=("$c")
-    LABELS+=("$(python3 -c '
+  # Bedrock turns a model on by itself on first use (Opus 4.7 and later need no form),
+  # so one tiny call is the only "enable" step. Test before asking, and offer only models
+  # this account can really use; say why the others are missing.
+  test_model() {
+    aws bedrock-runtime converse --region "${BEDROCK_REGION:-$REGION}" --model-id "$1" \
+      --messages '[{"role":"user","content":[{"text":"Reply with OK"}]}]' \
+      --inference-config '{"maxTokens":5}' >/dev/null 2>"${TMPDIR:-/tmp}/bedrock.err"
+  }
+  model_label() {
+    python3 -c '
 import re, sys
 from agent.cost import bedrock_prices
 mid, first, dim, n, g = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4], sys.argv[5]
@@ -425,43 +429,61 @@ what = ("deepest analysis" if "opus" in mid else
 price = f"${pi:g} in / ${po:g} out per 1M tokens" if pi else "price unknown"
 star = f"{g}★ recommended{n}  " if first else ""
 print(f"{name:<18} {star}{dim}{what} · {price}{n}")
-' "$c" "$([ "$c" = "${CANDIDATES[0]}" ] && echo 1 || echo 0)" "$DIM" "$N" "$G")")
+' "$1" "$2" "$DIM" "$N" "$G"
+  }
+  explain_error() { # short reason and what to do, from a Bedrock error
+    python3 -c '
+import re, sys
+e = " ".join(sys.stdin.read().split())
+e = re.sub(r"^aws: \[ERROR\]: An error occurred \((\w+)\) when calling the \w+ operation(?: \([^)]*\))?: ", r"\1: ", e)
+hint = ""
+if "not available for this account" in e or "AccessDenied" in e:
+    hint = " -> ask AWS Support or your account team to enable this model for the account, or pick another."
+elif "Throttl" in e or "Too many tokens" in e:
+    hint = " -> the account quota for this model is 0 or too low; request a quota increase."
+elif "ValidationException" in e:
+    hint = " -> this model id is not usable here."
+print((e[:400] + hint) if e else "no answer")
+' <"${TMPDIR:-/tmp}/bedrock.err"
+  }
+
+  printf '  Checking which models this account can use'
+  SHOWN=(); LABELS=(); MISSING=()
+  for fam in opus sonnet ergo; do
+    found=""; why=""
+    for c in "${CANDIDATES[@]}"; do
+      [ "$(family "$c")" = "$fam" ] || continue
+      printf '.'
+      if test_model "$c"; then found=$c; break; fi
+      [ -n "$why" ] || why="$c: $(explain_error)"
+    done
+    if [ -n "$found" ]; then
+      SHOWN+=("$found")
+    elif [ -n "$why" ]; then
+      MISSING+=("$why")
+    fi
+  done
+  echo
+  for m in "${MISSING[@]}"; do warn "not available: $m"; done
+  [ "${#SHOWN[@]}" -gt 0 ] || die "no model answered. The person running setup needs bedrock:InvokeModel and, once, aws-marketplace:Subscribe; the account needs a valid payment method. Or try the other inference location."
+  for c in "${SHOWN[@]}"; do
+    LABELS+=("$(model_label "$c" "$([ "$c" = "${SHOWN[0]}" ] && echo 1 || echo 0)")")
   done
   DEF_IX=1
   if [ -n "${PREV_MODEL_ID:-}" ]; then
     for i in "${!SHOWN[@]}"; do [ "$(family "${SHOWN[$i]}")" = "$(family "$PREV_MODEL_ID")" ] && DEF_IX=$((i + 1)); done
   fi
-
-  # Bedrock turns a model on by itself on first use (Opus 4.7 and later need no form),
-  # so one tiny call is the only "enable" step. It also proves this account can use it.
-  test_model() {
-    aws bedrock-runtime converse --region "${BEDROCK_REGION:-$REGION}" --model-id "$1" \
-      --messages '[{"role":"user","content":[{"text":"Reply with OK"}]}]' \
-      --inference-config '{"maxTokens":5}' >/dev/null 2>"${TMPDIR:-/tmp}/bedrock.err"
-  }
-  MODEL_ID=""
-  while [ -z "$MODEL_ID" ]; do
-    if [ "${#SHOWN[@]}" -gt 1 ]; then
-      choose MODEL_PICK "Which model should the agent use?" "$DEF_IX" "${LABELS[@]}"
-      for i in "${!LABELS[@]}"; do [ "${LABELS[$i]}" = "$MODEL_PICK" ] && PICKED=${SHOWN[$i]}; done
-    else
-      PICKED=${SHOWN[0]}
-    fi
-    # Try the picked model, then older models of the same family.
-    for c in "${CANDIDATES[@]}"; do
-      [ "$(family "$c")" = "$(family "$PICKED")" ] || continue
-      printf '  Testing %s ... ' "$c"
-      if test_model "$c"; then echo "${G}ok${N}"; MODEL_ID=$c; break; fi
-      echo "${RD}not available${N}: $(head -c 160 "${TMPDIR:-/tmp}/bedrock.err" | tr '\n' ' ')"
-    done
-    [ -n "$MODEL_ID" ] && break
-    if [ "${#SHOWN[@]}" -gt 1 ] && [ "${NONINTERACTIVE:-0}" != 1 ]; then
-      warn "no $(family "$PICKED") model answered; pick the other one"; MODEL_PICK=""
-    else
-      die "no model answered. The person running setup needs bedrock:InvokeModel and, once, aws-marketplace:Subscribe; the account needs a valid payment method."
-    fi
-  done
-  [ "$MODEL_ID" != "$PICKED" ] && warn "using $MODEL_ID because $PICKED did not answer in this account"
+  if [ "${#SHOWN[@]}" -gt 1 ]; then
+    choose MODEL_PICK "Which model should the agent use?" "$DEF_IX" "${LABELS[@]}"
+    for i in "${!LABELS[@]}"; do [ "${LABELS[$i]}" = "$MODEL_PICK" ] && MODEL_ID=${SHOWN[$i]}; done
+  else
+    MODEL_ID=${SHOWN[0]}
+    ok "only one model is available for this account and location: $(model_label "$MODEL_ID" 0 | sed 's/\x1b\[[0-9;]*m//g')"
+  fi
+  BEST_TRIED=${CANDIDATES[0]}
+  if [ "$(family "$MODEL_ID")" = "$(family "$BEST_TRIED")" ] && [ "$MODEL_ID" != "$BEST_TRIED" ]; then
+    warn "using $MODEL_ID because $BEST_TRIED did not answer in this account"
+  fi
   if [ "$INFERENCE_SCOPE" = regional ]; then
     BEST_GLOBAL=$(aws bedrock list-inference-profiles --region "${BEDROCK_REGION:-$REGION}" \
       --query "inferenceProfileSummaries[?starts_with(inferenceProfileId,'global.anthropic.claude-opus')].inferenceProfileId" \
