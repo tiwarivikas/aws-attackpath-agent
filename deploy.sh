@@ -63,7 +63,9 @@ choose() {
   local __v=$1 q=$2 def=$3; shift 3
   local opts=("$@") i ans
   if [ -n "${!__v:-}" ]; then
-    for i in "${opts[@]}"; do [ "$i" = "${!__v}" ] && return; done
+    for i in "${!opts[@]}"; do
+      if [ "${opts[$i]}" = "${!__v}" ] || [ "${opts[$i]%% *}" = "${!__v}" ]; then def=$((i + 1)); fi
+    done
   fi
   if [ "${NONINTERACTIVE:-0}" = 1 ]; then printf -v "$__v" '%s' "${opts[$((def-1))]}"; return; fi
   printf '%s? %s%s\n' "$Y" "$q" "$N"
@@ -315,7 +317,17 @@ if [ "$MODE" != run ]; then
   done
 
   info "Schedule"
-  choose SCHEDULE "How often should the scan run?" 1 once daily weekly monthly
+  CUR_SCHED=$(stack_param Schedule 2>/dev/null || true)
+  [ -n "$CUR_SCHED" ] && note "Current schedule: $(stack_out ScheduleSummary 2>/dev/null || echo "$CUR_SCHED")"
+  choose SCHEDULE "How often should the scan run?" 1 \
+    "once      ${DIM}no schedule; run scans yourself with ./run-now.sh (turns a schedule off)${N}" \
+    "daily" \
+    "weekly    ${DIM}Sundays${N}" \
+    "monthly   ${DIM}1st of the month${N}"
+  SCHEDULE=${SCHEDULE%% *}
+  if [ "$SCHEDULE" = once ] && [ -n "$CUR_SCHED" ] && [ "$CUR_SCHED" != none ]; then
+    ok "the $CUR_SCHED schedule will be turned off"
+  fi
   if [ "$SCHEDULE" != once ]; then
     ask TIMEZONE "Time zone" "${TIMEZONE:-Asia/Kolkata}"
     ask SCHEDULE_HOUR "Hour of day to start (0-23)" "${SCHEDULE_HOUR:-2}"
