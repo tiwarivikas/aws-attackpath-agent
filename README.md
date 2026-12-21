@@ -54,12 +54,14 @@ Confirm the "AWS Notification - Subscription Confirmation" email once, or the re
 
 ## Choosing the AI model and where it runs
 
-Setup asks where Amazon Bedrock may process the scan data. The data is findings and settings; secrets are never read.
+Setup asks where Amazon Bedrock may process the scan data. The data is findings and settings. Secret values are blocked or removed before the AI sees them (see Guardrails); names of variables and parameters are kept, so the report can say where a secret is.
 
 | Choice | Profile | Example in ap-south-1 (Dec 2026) |
 |---|---|---|
 | Global (default) | `global.*` | `global.anthropic.claude-opus-5-5` |
 | In-Region only | the geography's profile, for example `in.*` for India | `in.anthropic.claude-opus-5` |
+
+"In-Region only" picks a geographic inference profile. Bedrock may run the model in any Region of that geography (for India: the Indian Regions), not only the stack's Region. Prowler and the other collectors run in the scanned account and send nothing outside it except to Bedrock.
 
 Setup then lists the active Claude Opus and Sonnet profiles for that choice, newest Opus first (recommended), with the price of each, and the customer picks one. Setup makes one tiny test call to the picked model; if it does not answer, it asks for another. That call also turns the model on: Bedrock enables models on first use, and Claude Opus 4.7 and later need no use-case form. The person running setup needs `bedrock:InvokeModel` and, the first time, `aws-marketplace:Subscribe`. Set `MODEL_ID=...` to pick a model yourself, and run `./deploy.sh` → Reconfigure to change the choice later.
 
@@ -260,10 +262,23 @@ The comparison uses small JSON snapshots saved with each run (`findings_index.js
 
 ## Guardrails
 
-- **Read-only, enforced twice.** The task role grants read access only and denies `GetSecretValue`, `GetParameter`, `kms:Decrypt`, `s3:GetObject` (outside the report bucket), DynamoDB reads and similar. The agent's `aws_read` tool also allows only Get/List/Describe/Simulate-style calls and blocks the secret-returning ones (`agent/guard.py`).
-- **No shell, no internet tool.** Resource names, tags and policies can contain text an attacker wrote. The agent has no tool that runs commands or sends data out, so such text cannot make it change anything or leak anything.
-- **Secrets are redacted** from every file before upload (access keys, `user:password@` URLs, `password=`, JWTs, private keys).
-- **The report HTML is sanitized** and has a strict Content-Security-Policy. It cannot run scripts or load anything from outside.
+| Risk | What stops it |
+|---|---|
+| The scan changes something | The task role is read-only (`SecurityAudit`, `ViewOnlyAccess` and read-only additions). The agent's only AWS tool, `aws_read`, allows Get/List/Describe-style calls only. The agent has no shell and no internet tool. |
+| Secret values reach the AI or report | The role denies secret and data reads (`GetSecretValue`, `GetParameter*`, `kms:Decrypt` except via SNS and S3, `s3:GetObject` outside the report bucket, DynamoDB items, Cognito user lists). `aws_read` refuses the same calls plus `get_launch_template_data`, log reads and the credential report. Responses are scrubbed before the AI sees them: user data, environment variables (ECS, Lambda, CodeBuild, App Runner, Glue), CloudFormation parameters and outputs. Names stay, values go. Every text is then pattern-redacted (AWS keys, `*_PASSWORD=`, JSON name/value pairs, GitHub, GitLab, Slack, Stripe, Google, OpenAI tokens, JWTs, private keys, `user:pass@` URLs). Prowler itself reads user data and code to find secrets, and reports only where they are. |
+| Text an attacker wrote (tags, names, custom Security Hub findings) steers the AI | All account data reaches the AI inside `<account-data>` markers with control and direction-override characters removed and long text cut. The prompt says to treat it as data and to report instruction-like text as tampering. Even if the AI were misled, it has no tool that can change or send anything. |
+| The AI reads another account | `aws_read` refuses parameters that name another account's ARN or account ID, and adds `ExpectedBucketOwner` to S3 calls, so S3 itself refuses other owners' buckets. |
+| The report sends the reader elsewhere or runs code | Agent-written HTML is rebuilt from an allow-list: plain tags only, no `style`, no event handlers, links only to `#anchors` inside the report. The page also has a strict Content-Security-Policy (no scripts, no external loads, `base-uri` and `form-action` off). |
+| A real problem is hidden by a name | Only AWS service-linked roles, AWS SSO roles and this scanner's own roles (by exact ARN) are left out. Roles named like CDK or like the stack are shown and labelled. CloudTrail events are never dropped; the scanner's own are labelled. |
+| Runaway time or cost | Bedrock budget per scan (`MaxBedrockUSD`), a hard time limit in the task (`MaxRuntimeMinutes`), time limits on every Step Functions step, and a time cap per Region for each collector. |
+| A changed build | Base image pinned by digest; every Python package pinned by version and hash; ECR tags are immutable and the task runs the commit tag it was built from. |
+
+Updating the pinned packages: edit `agent/requirements.txt`, then
+
+```bash
+docker run --rm -v "$PWD/agent:/w" -w /w public.ecr.aws/docker/library/python:3.12-slim sh -c \
+  'pip install -q pip-tools && pip-compile -q --generate-hashes --allow-unsafe -o requirements.lock requirements.txt'
+```
 
 ## The prompt gets better over time
 
@@ -278,7 +293,11 @@ Review the prompt: [prompts/assessment.md](prompts/assessment.md), [prompts/runt
 
 ## Cost
 
-The agent uses Bedrock prompt caching. Each AI call re-sends the whole conversation, and cached tokens cost 5% of normal input, so a run costs about 90% less than without caching. Set `PROMPT_CACHE=off` on the task to turn it off.
+The agent uses Bedrock prompt caching. Each AI call re-sends the whole conversation, and cached tokens cost 5% of normal input. In a small test the input cost fell by more than half; the saving grows with longer runs, but it varies, so read the real numbers in each report's Run statistics. Set `PROMPT_CACHE=off` on the task to turn it off.
+
+**Budget.** Each account scan has a Bedrock budget (`MaxBedrockUSD`, default $15, asked at setup). It covers every attempt of one scan. At 80% the agent is told to stop investigating and finish; at 100% the AI step stops, the report is written with what is done, it is marked PARTIAL with "Bedrock budget reached", and the scan is not resumed (that would spend more). Prowler results and the full baseline are complete either way. `0` means no limit.
+
+**Less data to the AI.** Of Prowler's checks, only those that matter for attack paths (IMDS, public access, IAM, secrets, logging, detection, WAF, snapshots and similar) reach the AI, grouped by check with their resources. Every other check is still listed in section 9 by code, and the AI sees only its counts.
 
 Every report ends with **Run statistics**: time per step, Bedrock input, output and cache tokens, and an approximate cost (Bedrock + Fargate) from AWS list prices. The trends dashboard shows time and cost per scan, and the Organization report totals them across accounts. Set `INPUT_PRICE_PER_MTOK` / `OUTPUT_PRICE_PER_MTOK` on the task to use your own prices.
 
@@ -298,6 +317,7 @@ Other variables: `STACK_NAME`, `MODEL_ID`, `BEDROCK_REGION`, `SCAN_REGIONS`, `VP
 
 ## Limits
 
+- Very large Organizations: Step Functions runs the accounts from one list in its state. This works for a few hundred accounts. For thousands, switch the Map state to a distributed map reading the list from S3.
 - IAM simulation has no request context: tag, VPC and IP conditions are not evaluated. The report says so.
 - Out of scope: application code, OS hardening inside instances, data contents, penetration testing.
 

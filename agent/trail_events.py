@@ -5,13 +5,13 @@ limited to about 2 calls per second per Region, so calls in one Region run one a
 """
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 from botocore.config import Config
 
 log = logging.getLogger("trail")
-CFG = Config(retries={"max_attempts": 10, "mode": "adaptive"})
+CFG = Config(retries={"max_attempts": 6, "mode": "adaptive"}, connect_timeout=10, read_timeout=40)
+REGION_LIMIT_S = 600
 CAP = 50  # events kept per name per Region
 
 # event name -> (category, why it matters)
@@ -100,13 +100,28 @@ def _region(sess, region: str) -> tuple[list[dict], dict]:
         return rows, {"region": region, "status": f"error: {str(e)[:150]}", "events": len(rows)}
 
 
-def collect(sess: boto3.Session, regions: list[str]) -> tuple[list[dict], list[dict]]:
+def _session_prefix(role_arn: str) -> str:
+    """arn:aws:iam::1:role/X -> arn:aws:sts::1:assumed-role/X/"""
+    try:
+        acct = role_arn.split(":")[4]
+        name = role_arn.rsplit("/", 1)[-1]
+        return f"arn:aws:sts::{acct}:assumed-role/{name}/"
+    except IndexError:
+        return role_arn
+
+
+def collect(sess: boto3.Session, regions: list[str], own_roles: set = frozenset()) -> tuple[list[dict], list[dict]]:
     regions = sorted(set(regions) | {"us-east-1"})
-    with ThreadPoolExecutor(4) as pool:
-        out = list(pool.map(lambda r: _region(sess, r), regions))
+    from agent import timebox
+    out = []
+    for region, res, err in timebox.map_limited(lambda r: _region(sess, r), regions, 4, REGION_LIMIT_S, "cloudtrail"):
+        out.append(res if res else ([], {"region": region, "status": f"error: {err}", "events": 0}))
     rows = [x for r, _ in out for x in r]
-    # The scanner's own reads never match these write events, but its own stack changes can.
-    rows = [r for r in rows if "attackpath" not in (r.get("principal") or "").lower()]
+    # Label (never drop) events made by this scanner's own roles, matched by exact role ARN.
+    for r in rows:
+        p = r.get("principal") or ""
+        if any(p == o or p.startswith(_session_prefix(o)) for o in own_roles):
+            r["expected"] = "made by this scanner's own role"
     rows.sort(key=lambda r: r["time"], reverse=True)
     log.info("trail events: %d in %d Regions", len(rows), len(regions))
     return rows, [c for _, c in out]

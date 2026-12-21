@@ -41,6 +41,19 @@ Parameters:
     AllowedValues: [low, medium, high, max]
     Default: high
     Description: Thinking effort for models with adaptive thinking (Claude Opus 5 and later).
+  MaxBedrockUSD:
+    Type: Number
+    Default: 15
+    MinValue: 0
+    Description: >-
+      Bedrock spend limit per account scan, in USD (all attempts of one scan together).
+      At 80% the agent is told to finish; at 100% the AI step stops and the report is written
+      with what is done. 0 = no limit.
+  ImageTag:
+    Type: String
+    Default: latest
+    AllowedPattern: "^[A-Za-z0-9._-]{1,128}$"
+    Description: Scanner image tag in ECR (deploy.sh sets the commit it built).
   ResumeMaxHours:
     Type: Number
     Default: 24
@@ -190,6 +203,7 @@ Resources:
     Type: AWS::ECR::Repository
     Properties:
       EmptyOnDelete: true
+      ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration: { ScanOnPush: true }
       EncryptionConfiguration: { EncryptionType: AES256 }
       LifecyclePolicy:
@@ -418,6 +432,10 @@ Resources:
                   - rds-db:connect
                   - redshift:GetClusterCredentials
                   - sts:GetFederationToken
+                  - cognito-idp:ListUsers
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:ListUsersInGroup
+                  - cognito-idp:AdminListDevices
               # Decrypt only through SNS (encrypted report topic) and S3 (own report
               # bucket, where earlier reports and checkpoints live). Never directly.
               - Sid: DecryptOnlyViaSnsAndS3
@@ -487,7 +505,7 @@ Resources:
       TaskRoleArn: !GetAtt TaskRole.Arn
       ContainerDefinitions:
         - Name: scanner
-          Image: !Sub ${Repository.RepositoryUri}:latest
+          Image: !Sub ${Repository.RepositoryUri}:${ImageTag}
           Essential: true
           ReadonlyRootFilesystem: false
           LogConfiguration:
@@ -505,6 +523,14 @@ Resources:
             - { Name: THINKING_BUDGET, Value: !Ref ThinkingBudget }
             - { Name: THINKING_EFFORT, Value: !Ref ThinkingEffort }
             - { Name: RESUME_MAX_HOURS, Value: !Ref ResumeMaxHours }
+            - { Name: MAX_BEDROCK_USD, Value: !Ref MaxBedrockUSD }
+            - { Name: IMAGE_TAG, Value: !Ref ImageTag }
+            - Name: OWN_ROLE_ARNS
+              Value: !Join
+                - ","
+                - - !GetAtt TaskRole.Arn
+                  - !GetAtt ExecutionRole.Arn
+                  - !GetAtt BuildRole.Arn
             - { Name: RESUME_MAX_ATTEMPTS, Value: !Ref ResumeMaxAttempts }
             - { Name: MAX_RUNTIME_MINUTES, Value: !Ref MaxRuntimeMinutes }
             - { Name: SCAN_REGIONS, Value: !Ref ScanRegions }
@@ -742,6 +768,7 @@ Resources:
               "Type": "Task",
               "Resource": "arn:aws:states:::lambda:invoke",
               "Parameters": { "FunctionName": "${Resolver}", "Payload": { "input.$": "$" } },
+              "TimeoutSeconds": 600,
               "ResultSelector": { "run_id.$": "$.Payload.run_id", "accounts.$": "$.Payload.accounts" },
               "ResultPath": "$.targets",
               "Next": "ScanAccounts"
@@ -758,6 +785,8 @@ Resources:
                   "Scan": {
                     "Type": "Task",
                     "Resource": "arn:aws:states:::ecs:runTask.sync",
+                    "TimeoutSeconds": 46800,
+                    "ResultPath": null,
                     "Parameters": {
                       "Cluster": "${Cluster}",
                       "TaskDefinition": "${TaskDef}",
@@ -771,18 +800,19 @@ Resources:
                     },
                     "Retry": [ { "ErrorEquals": ["ECS.AmazonECSException", "States.Timeout"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 },
                                { "ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 120, "MaxAttempts": 2, "BackoffRate": 1 } ],
-                    "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ScanFailed" } ],
+                    "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "ScanFailed" } ],
                     "End": true
                   },
                   "ScanFailed": { "Type": "Pass", "End": true }
                 }
               },
-              "ResultPath": "$.scans",
+              "ResultPath": null,
               "Next": "Rollup"
             },
             "Rollup": {
               "Type": "Task",
               "Resource": "arn:aws:states:::ecs:runTask.sync",
+              "TimeoutSeconds": 3600,
               "Parameters": {
                 "Cluster": "${Cluster}",
                 "TaskDefinition": "${TaskDef}",

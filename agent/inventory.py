@@ -1,5 +1,7 @@
 """Deterministic pre-passes: account facts, Regions with resources, IAM simulation."""
 import json
+
+from agent import timebox
 import logging
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +10,8 @@ import boto3
 from botocore.config import Config
 
 log = logging.getLogger("inventory")
-CFG = Config(retries={"max_attempts": 10, "mode": "adaptive"}, read_timeout=60)
+CFG = Config(retries={"max_attempts": 6, "mode": "adaptive"}, connect_timeout=10, read_timeout=40)
+REGION_PROBE_LIMIT_S = 90
 
 # Sensitive actions from the assessment prompt, Stage 3.
 SENSITIVE = {
@@ -69,7 +72,7 @@ def _region_has_resources(sess: boto3.Session, region: str) -> bool:
     ]
     for svc, fn in checks:
         try:
-            if fn(sess.client(svc, region_name=region, config=CFG)):
+            if fn(sess.client(svc, region_name=region, config=timebox.FAST)):
                 return True
         except Exception:  # noqa: BLE001  (service not in Region, opt-in, etc.)
             continue
@@ -80,24 +83,30 @@ def regions_with_resources(sess: boto3.Session, home: str) -> list[str]:
     ec2 = sess.client("ec2", region_name=home, config=CFG)
     enabled = [r["RegionName"] for r in ec2.describe_regions(
         Filters=[{"Name": "opt-in-status", "Values": ["opt-in-not-required", "opted-in"]}])["Regions"]]
-    with ThreadPoolExecutor(8) as pool:
-        flags = list(pool.map(lambda r: _region_has_resources(sess, r), enabled))
-    active = sorted({r for r, f in zip(enabled, flags) if f} | {home, "us-east-1"})
+    res = timebox.map_limited(lambda r: _region_has_resources(sess, r), enabled, 8,
+                              REGION_PROBE_LIMIT_S, "region probe")
+    slow = [r for r, _, err in res if err]
+    if slow:
+        log.warning("regions skipped (no answer in %ds): %s", REGION_PROBE_LIMIT_S, slow)
+    active = sorted({r for r, flag, _ in res if flag} | {home, "us-east-1"})
     log.info("regions enabled=%d with resources=%s", len(enabled), active)
     return active
 
 
-def _expected(arn: str, path: str, own_stack: str) -> str:
+def _expected(arn: str, path: str, own_roles: set) -> tuple[str, bool]:
+    """(label, hidden). Only roles nobody in the account can create or change are hidden:
+    AWS service-linked and SSO-reserved paths, and this scanner's own roles by exact ARN.
+    Name patterns are labels only, because anyone can name a role like that."""
     name = arn.rsplit("/", 1)[-1]
     if path.startswith("/aws-service-role/"):
-        return "service-linked role"
-    if path.startswith("/aws-reserved/"):
-        return "AWS-reserved SSO role"
+        return "service-linked role", True
+    if path.startswith("/aws-reserved/sso.amazonaws.com/"):
+        return "AWS-reserved SSO role", True
+    if arn in own_roles:
+        return "this scanner's own role", True
     if name.startswith("cdk-") and "-cfn-exec-role-" in name:
-        return "CDK bootstrap execution role"
-    if own_stack and name.startswith(own_stack):
-        return "this scanner's own role"
-    return ""
+        return "looks like a CDK bootstrap role (by name only; still shown)", False
+    return "", False
 
 
 def _simulate(iam, arn: str) -> dict:
@@ -147,7 +156,7 @@ def external_trusts(doc, own_account: str) -> list[dict]:
     return out
 
 
-def iam_simulation(sess: boto3.Session, own_stack: str, own_account: str = "") -> list[dict]:
+def iam_simulation(sess: boto3.Session, own_roles: set, own_account: str = "") -> list[dict]:
     iam = sess.client("iam", config=CFG)
     principals, trusts = [], {}
     for page in iam.get_paginator("list_roles").paginate():
@@ -162,7 +171,8 @@ def iam_simulation(sess: boto3.Session, own_stack: str, own_account: str = "") -
 
     def one(p):
         kind, arn, path = p
-        row = {"type": kind, "arn": arn, "expected": _expected(arn, path, own_stack)}
+        label, hidden = _expected(arn, path, own_roles)
+        row = {"type": kind, "arn": arn, "expected": label, "hidden": hidden}
         if arn in trusts:
             row["external_trust"] = trusts[arn]
         try:

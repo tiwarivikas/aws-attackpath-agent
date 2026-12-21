@@ -77,6 +77,8 @@ def load_previous(s3, bucket: str, account: str, current_run: str) -> dict | Non
         summ = _get(s3, bucket, base + "summary.json")
         if not summ or summ.get("status") not in ("COMPLETED", "PARTIAL"):
             continue
+        if "security_readiness" in summ and summ["security_readiness"] is None:
+            continue  # not scored: nothing to compare with
         return {"run_id": rid, "summary": summ,
                 "findings": _get(s3, bucket, base + "findings_index.json"),
                 "env": _get(s3, bucket, base + "env_snapshot.json"),
@@ -333,7 +335,8 @@ def render_dashboard(account: str, alias: str, runs: list[dict], bucket: str, re
     """Trends across every scan of one account. Links are relative, so the folder works offline too."""
     from agent.report import CSS
     e = html.escape
-    runs = [r for r in runs if r.get("status") in ("COMPLETED", "PARTIAL")]
+    runs = [r for r in runs if r.get("status") in ("COMPLETED", "PARTIAL")
+            and isinstance(r.get("security_readiness"), (int, float))]
     if not runs:
         return ""
     lab = lambda r: (r.get("facts") or {}).get("date") or r["run_id"][:8]
@@ -352,7 +355,7 @@ def render_dashboard(account: str, alias: str, runs: list[dict], bucket: str, re
         delta = ch.get("score_delta")
         link = f"{e(r['run_id'])}/report.html"
         con = f"https://s3.console.aws.amazon.com/s3/object/{bucket}?prefix=reports/{account}/{r['run_id']}/report.html&region={region}"
-        rows += (f"<tr><td>{e(lab(r))}</td><td><b>{r.get('security_readiness', '')}</b> {e(r.get('grade', ''))}</td>"
+        rows += (f"<tr><td>{e(lab(r))}</td><td><b>{'' if r.get('security_readiness') is None else r['security_readiness']}</b> {e(r.get('grade') or '')}</td>"
                  f"<td>{'' if delta is None else ('+' if delta >= 0 else '') + str(delta)}</td>"
                  f"<td>{e(ch.get('verdict', 'first scan' if not ch else ''))}</td>"
                  f"<td>{r.get('critical_paths', '')}</td><td>{r.get('critical', '')}</td><td>{r.get('high', '')}</td>"
@@ -361,7 +364,7 @@ def render_dashboard(account: str, alias: str, runs: list[dict], bucket: str, re
                  f"<td>{_mins(r)}</td><td>{_usd(r)}</td>"
                  f"<td><a href='{link}'>report</a> · <a href='{e(con)}'>console</a></td></tr>")
     trend = (last.get("security_readiness") or 0) - (first.get("security_readiness") or 0)
-    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
     return f"""<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content="{csp}">
 <title>CONFIDENTIAL - Security trends {e(account)}</title><style>{CSS}</style></head><body><main>
 <p><span class="conf">CONFIDENTIAL</span> &nbsp; read-only scans</p>

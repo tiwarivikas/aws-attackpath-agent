@@ -13,13 +13,13 @@ so the agent sees one row per resource with every source that flagged it.
 import logging
 import re
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 from botocore.config import Config
 
 log = logging.getLogger("native")
-CFG = Config(retries={"max_attempts": 10, "mode": "adaptive"}, read_timeout=60)
+CFG = Config(retries={"max_attempts": 6, "mode": "adaptive"}, connect_timeout=10, read_timeout=40)
+JOB_LIMIT_S = 600  # one source in one Region
 CAP = 5000  # per source per Region, so a noisy account cannot stall the run
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4, "": 5}
 _ID = re.compile(r"\b((?:i|sg|vpc|subnet|ami|snap|vol|eni|igw|nat|lt|acl)-[0-9a-f]{8,17})\b")
@@ -165,8 +165,11 @@ def collect(sess: boto3.Session, regions: list[str]) -> tuple[list[dict], list[d
         except Exception as e:  # noqa: BLE001
             return [], {"source": src, "region": region, "findings": 0, "status": f"error: {str(e)[:150]}"}
 
-    with ThreadPoolExecutor(8) as pool:
-        out = list(pool.map(run, jobs))
+    from agent import timebox
+    out = []
+    for job, res, err in timebox.map_limited(run, jobs, 8, JOB_LIMIT_S, "security service"):
+        out.append(res if res else ([], {"source": job[0], "region": job[1], "findings": 0,
+                                         "status": f"error: {err}"}))
     findings = [f for rows, _ in out for f in rows]
     # Security Hub with cross-Region aggregation returns the same finding in several Regions.
     seen, unique = set(), []

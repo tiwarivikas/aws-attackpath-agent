@@ -234,7 +234,7 @@ def build(facts: dict, sections: dict, summary: dict, findings: list[dict],
             inner = cost.render(stats or {})
         body.append(f"<h2 id='s{n}'>{LABEL.get(n, n)}. {e(sec['title'] if sec else title)}</h2>{inner}")
     nav = _toc(sections, summary, paths or [], changes, facts)
-    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\"><title>CONFIDENTIAL – AWS attack path "
             f"assessment {e(facts.get('account_id', ''))}</title><style>{CSS}</style></head>"

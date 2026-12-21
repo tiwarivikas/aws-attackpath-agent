@@ -102,6 +102,11 @@ def narrative(digest: dict) -> str:
         return ""
 
 
+def _score_key(v) -> float:
+    """Weakest first; accounts without a score go last."""
+    return v if isinstance(v, (int, float)) else 101
+
+
 def _org_score(accounts: dict) -> str:
     """Organization score = the average of account scores, shown with the weakest account."""
     from agent import score
@@ -142,11 +147,12 @@ def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region
            for k in ("critical", "high", "medium", "low", "critical_paths")}
     threats = [a for a in accounts.values() if (a.get("summary") or {}).get("compromise_signs")]
     rows = ""
-    for aid, a in sorted(accounts.items(), key=lambda kv: (kv[1].get("summary") or {}).get("security_readiness", 101)):
+    for aid, a in sorted(accounts.items(), key=lambda kv: _score_key((kv[1].get("summary") or {}).get("security_readiness"))):
         s = a.get("summary") or {}
         link = (f"https://s3.console.aws.amazon.com/s3/buckets/{bucket}?prefix=reports/{aid}/{run_id}/&region={region}")
         rows += (f"<tr><td><code>{e(aid)}</code></td><td>{e(a.get('name', ''))}</td><td>{e(s.get('status', 'NO REPORT'))}</td>"
-                 f"<td><b>{s.get('security_readiness', '')}</b> {e(s.get('grade', ''))}</td>"
+                 f"<td><b>{'' if s.get('security_readiness') is None else s['security_readiness']}</b> "
+                 f"{e(s.get('grade') or ('not scored' if s.get('status') else ''))}</td>"
                  + "".join(f"<td>{s.get(k, '')}</td>" for k in ("critical_paths", "critical", "high", "medium", "low"))
                  + f"<td>{(str(s['readiness_score']) + '/15') if isinstance(s.get('readiness_score'), int) and s['readiness_score'] >= 0 else ''}</td>"
                  + f"<td>{'YES' if s.get('compromise_signs') else ''}</td><td>{e(s.get('headline', ''))}</td>"
@@ -162,7 +168,7 @@ def build_html(run_id, accounts, skipped, paths, controls, story, bucket, region
     scps = controls.get("scps")
     scp_html = (f"<p>{len(scps)} SCPs: {e(', '.join(x['name'] for x in scps))}</p>" if scps is not None
                 else f"<p>{e(controls.get('scps_error', ''))}</p>")
-    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
     from agent.report import CSS
     return f"""<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content="{csp}">
 <title>CONFIDENTIAL - Organization attack path summary {e(run_id)}</title><style>{CSS}</style></head><body><main>
@@ -207,7 +213,7 @@ def org_dashboard(runs: list[dict], bucket: str, region: str) -> str:
     ids = sorted({a for r in runs for a in r["accounts"]})
     head = "".join(f"<th>{e(lab(r))}</th>" for r in runs[-8:])
     rows = ""
-    for aid in sorted(ids, key=lambda a: (runs[-1]["accounts"].get(a) or {}).get("security_readiness", 101)):
+    for aid in sorted(ids, key=lambda a: _score_key((runs[-1]["accounts"].get(a) or {}).get("security_readiness"))):
         cells = ""
         prev = None
         for r in runs[-8:]:
@@ -218,7 +224,7 @@ def org_dashboard(runs: list[dict], bucket: str, region: str) -> str:
             prev = v if v is not None else prev
         dash = f"../reports/{aid}/dashboard.html"
         rows += f"<tr><td><code>{e(aid)}</code></td>{cells}<td><a href='{e(dash)}'>trends</a></td></tr>"
-    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
     last = avg(runs[-1])
     return f"""<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content="{csp}">
 <title>CONFIDENTIAL - Organization security trends</title><style>{CSS}</style></head><body><main>

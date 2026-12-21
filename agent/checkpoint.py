@@ -132,6 +132,8 @@ def find_resumable(s3, bucket: str, account: str, max_hours: float, max_attempts
         meta = cp.load_meta()
         if meta.get("completed"):
             return None, f"last run {rid} completed"
+        if meta.get("budget_reached"):
+            return None, f"run {rid} stopped at its Bedrock budget"
         if meta.get("attempts", 0) >= max_attempts:
             return None, f"run {rid} already tried {meta['attempts']} times"
         return rid, f"resuming run {rid} (attempt {meta.get('attempts', 0) + 1} of {max_attempts})"

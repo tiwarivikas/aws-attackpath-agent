@@ -116,7 +116,9 @@ if git fetch -q origin 2>/dev/null; then
   fi
 fi
 SRC_SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo local)
-[ -n "$(git status --porcelain 2>/dev/null || true)" ] && SRC_SHA="${SRC_SHA}-modified"
+if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then
+  SRC_SHA="${SRC_SHA}-modified-$(date -u +%Y%m%d%H%M%S)"  # ECR tags are immutable: never reuse one
+fi
 
 # ---------- 1. existing deployment? ----------
 STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE)
@@ -138,11 +140,14 @@ case "$STATUS" in
       echo "  Scope    : this account only"
     fi
     # Which code is deployed? CodeBuild tags the image with the commit it was built from.
-    DEPLOYED_SHA=$(aws ecr describe-images --repository-name "$(stack_out RepositoryUri | cut -d/ -f2-)" \
-      --image-ids imageTag=latest --query 'imageDetails[0].imageTags' --output text 2>/dev/null \
-      | tr '\t' '\n' | grep -v '^latest$' | head -1 || true)
+    DEPLOYED_SHA=$(stack_param ImageTag)
+    if [ "$DEPLOYED_SHA" = latest ] || [ -z "$DEPLOYED_SHA" ]; then  # deployed before pinned tags
+      DEPLOYED_SHA=$(aws ecr describe-images --repository-name "$(stack_out RepositoryUri | cut -d/ -f2-)" \
+        --image-ids imageTag=latest --query 'imageDetails[0].imageTags' --output text 2>/dev/null \
+        | tr '\t' '\n' | grep -v '^latest$' | head -1 || true)
+    fi
     NEW_CODE=0; ACT_DEF=1
-    if [ -n "$DEPLOYED_SHA" ] && [ "$DEPLOYED_SHA" != "$SRC_SHA" ]; then NEW_CODE=1; ACT_DEF=2; fi
+    if [ -n "$DEPLOYED_SHA" ] && [ "${DEPLOYED_SHA%%-modified*}" != "${SRC_SHA%%-modified*}" ]; then NEW_CODE=1; ACT_DEF=2; fi
     if [ "$NEW_CODE" = 1 ]; then
       warn "the code in this folder (${B}$SRC_SHA${N}) differs from the deployed scanner (${B}$DEPLOYED_SHA${N}). Choose 2 to update."
     else
@@ -167,6 +172,7 @@ case "$STATUS" in
     TIMEZONE=${TIMEZONE:-$(stack_param ScheduleTimezone)}
     PREV_PROMPT_SOURCE=$(stack_param PromptSource)
     INFERENCE_SCOPE=${INFERENCE_SCOPE:-$(stack_param InferenceScope)}
+    MAX_BEDROCK_USD=${MAX_BEDROCK_USD:-$(stack_param MaxBedrockUSD)}
     PREV_MODEL_ID=$(stack_param ModelId)
     BEDROCK_REGION=${BEDROCK_REGION:-$(stack_param BedrockRegion)}
     SCAN_REGIONS=${SCAN_REGIONS:-$(stack_param ScanRegions)}
@@ -184,6 +190,48 @@ case "$STATUS" in
     fi
     ;;
 esac
+
+# ---------- network check ----------
+# The scan task needs outbound HTTPS to AWS APIs, ECR and (optionally) GitHub. Check the route
+# and VPC Block Public Access before deploying, so a scan never "starts" and then cannot run.
+net_check() {
+  local vpc=$1 subnets=$2 pubip=$3 bpa excl problems
+  bpa=$(aws ec2 describe-vpc-block-public-access-options \
+    --query 'VpcBlockPublicAccessOptions.InternetGatewayBlockMode' --output text 2>/dev/null || echo off)
+  excl=$(aws ec2 describe-vpc-block-public-access-exclusions --output json 2>/dev/null || echo '{}')
+  problems=$(aws ec2 describe-route-tables --filters "Name=vpc-id,Values=$vpc" --output json | python3 -c '
+import json, sys
+rts = json.load(sys.stdin)["RouteTables"]
+subnets, pubip, bpa = sys.argv[1].split(","), sys.argv[2], sys.argv[3]
+excl = json.loads(sys.argv[4] or "{}").get("VpcBlockPublicAccessExclusions", [])
+vpc = rts[0]["VpcId"] if rts else ""
+main = next((r for r in rts if any(a.get("Main") for a in r.get("Associations", []))), None)
+def excluded(sub):
+    for e in excl:
+        if e.get("State", "").endswith("complete") and e.get("InternetGatewayExclusionMode") in ("allow-egress", "allow-bidirectional") \
+           and (e.get("ResourceArn", "").endswith("/" + sub) or e.get("ResourceArn", "").endswith("/" + vpc)):
+            return True
+    return False
+for sub in subnets:
+    rt = next((r for r in rts if any(a.get("SubnetId") == sub for a in r.get("Associations", []))), main)
+    tgt = ""
+    for rr in (rt or {}).get("Routes", []):
+        if rr.get("DestinationCidrBlock") == "0.0.0.0/0" and rr.get("State") == "active":
+            tgt = rr.get("GatewayId") or rr.get("NatGatewayId") or rr.get("TransitGatewayId") or rr.get("NetworkInterfaceId") or "other"
+    if not tgt:
+        print(f"{sub}: no active route to the internet (0.0.0.0/0)")
+    elif tgt.startswith("igw-"):
+        if pubip != "ENABLED":
+            print(f"{sub}: routes through an internet gateway, so the task needs a public IP (AssignPublicIp=ENABLED)")
+        if bpa == "block-bidirectional" and not excluded(sub):
+            print(f"{sub}: VPC Block Public Access ({bpa}) blocks internet-gateway traffic for this subnet")
+' "$subnets" "$pubip" "$bpa" "$excl")
+  if [ -n "$problems" ]; then
+    printf '%s\n' "$problems" | while IFS= read -r l; do warn "$l"; done
+    die "the scan task could not reach AWS from these subnets. Use private subnets with a NAT gateway (SUBNET_IDS=..., ASSIGN_PUBLIC_IP=DISABLED), or add a VPC Block Public Access exclusion (allow-egress) for $vpc."
+  fi
+  ok "network: subnets reach the internet${bpa:+ (VPC Block Public Access: $bpa)}"
+}
 
 # ---------- 2. questions ----------
 ORG_MODE=false
@@ -410,6 +458,13 @@ print(f"{name:<18} {star}{dim}{what} · {price}{n}")
   else
     ok "model: $MODEL_ID"
   fi
+  note "The AI step stops when a scan reaches this Bedrock spend; the report keeps what is done."
+  while :; do
+    ask MAX_BEDROCK_USD "Bedrock budget per account scan, in USD (0 = no limit)" "${MAX_BEDROCK_USD:-15}"
+    [[ "$MAX_BEDROCK_USD" =~ ^[0-9]+([.][0-9]+)?$ ]] && break
+    warn "enter a number, for example 15"; MAX_BEDROCK_USD=""
+    [ "${NONINTERACTIVE:-0}" = 1 ] && die "MAX_BEDROCK_USD must be a number"
+  done
 fi
 
 if [ "$MODE" = new ] || [ "$MODE" = update ]; then
@@ -434,6 +489,7 @@ if [ "$MODE" = new ] || [ "$MODE" = update ]; then
     fi
   fi
   [ -n "${VPC_ID:-}" ] && [ -n "${SUBNET_IDS:-}" ] || die "a VPC and subnets are needed"
+  net_check "$VPC_ID" "$SUBNET_IDS" "${ASSIGN_PUBLIC_IP:-ENABLED}"
 fi
 
 # ---------- member account role (Organization mode) ----------
@@ -554,6 +610,13 @@ confirm_email_now() {
   warn "Lost the email? Run ./deploy.sh, choose Reconfigure, and keep the same address to get a new one."
 }
 
+# New code gets a new, immutable image tag; otherwise keep the deployed one.
+if [ "$MODE" = new ] || [ "$MODE" = update ]; then
+  IMAGE_TAG=$SRC_SHA
+else
+  IMAGE_TAG=$(stack_param ImageTag); IMAGE_TAG=${IMAGE_TAG:-latest}
+fi
+
 # ---------- 3. deploy the stack ----------
 if [ "$MODE" != run ]; then
   info "Deploying stack $STACK (2-4 minutes)"
@@ -567,7 +630,7 @@ if [ "$MODE" != run ]; then
       "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" "AssignPublicIp=${ASSIGN_PUBLIC_IP:-ENABLED}" \
       "OrgMode=$ORG_MODE" "TargetOUs=${TARGET_OUS:-}" "TargetAccounts=${TARGET_ACCOUNTS:-}" \
       "ExcludeAccounts=${EXCLUDE_ACCOUNTS:-}" "MaxConcurrency=${MAX_CONCURRENCY:-3}" \
-      "NotifyEachAccount=${NOTIFY_EACH:-false}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
+      "NotifyEachAccount=${NOTIFY_EACH:-false}" "ImageTag=$IMAGE_TAG" "MaxBedrockUSD=${MAX_BEDROCK_USD:-15}" "ExternalId=${EXTERNAL_ID:-not-used-in-single-account-mode}" >/dev/null
   ok "stack ready"
   if [ "$(pending_subs)" != 0 ]; then
     warn "AWS has sent a confirmation email to ${B}$EMAIL${N}. Check your inbox now."
@@ -582,8 +645,10 @@ LOGGROUP=$(stack_out LogGroup)
 # ---------- 4. build the image from this folder ----------
 NEED_BUILD=0
 [ "$MODE" = new ] || [ "$MODE" = update ] && NEED_BUILD=1
-if [ "$NEED_BUILD" = 0 ] && ! aws ecr describe-images --repository-name "$(stack_out RepositoryUri | cut -d/ -f2-)" \
-     --image-ids imageTag=latest >/dev/null 2>&1; then NEED_BUILD=1; fi
+if [ "$NEED_BUILD" = 1 ] && aws ecr describe-images --repository-name "$(stack_out RepositoryUri | cut -d/ -f2-)" \
+     --image-ids "imageTag=$IMAGE_TAG" >/dev/null 2>&1; then
+  ok "image $IMAGE_TAG is already built"; NEED_BUILD=0
+fi
 if [ "$NEED_BUILD" = 1 ]; then
   info "Building the scanner image in CodeBuild from this folder ($SRC_SHA, about 5 minutes)"
   ZIP="${TMPDIR:-/tmp}/attackpath-source-$$.zip"
@@ -599,7 +664,7 @@ PY
   aws s3 cp "$ZIP" "s3://$BUCKET/build/source.zip" --sse aws:kms --only-show-errors
   rm -f "$ZIP"
   BUILD_ID=$(aws codebuild start-build --project-name "$PROJECT" \
-    --environment-variables-override "name=SOURCE_SHA,value=$SRC_SHA,type=PLAINTEXT" --query build.id --output text)
+    --environment-variables-override "name=SOURCE_SHA,value=$SRC_SHA,type=PLAINTEXT" "name=IMAGE_TAG,value=$IMAGE_TAG,type=PLAINTEXT" --query build.id --output text)
   while :; do
     BS=$(aws codebuild batch-get-builds --ids "$BUILD_ID" --query 'builds[0].buildStatus' --output text)
     case "$BS" in
@@ -623,7 +688,9 @@ esac
 [ "${NO_RUN:-0}" = 1 ] && START=0
 if [ "$START" = 1 ]; then
   info "Starting the first scan now"
-  ./run-now.sh | while IFS= read -r l; do echo "  $l"; done
+  if ! ./run-now.sh | while IFS= read -r l; do echo "  $l"; done; then
+    die "the scan did not start; the reason is above. Fix it, then run ./run-now.sh"
+  fi
   if [ "$ORG_MODE" = true ]; then STARTED=org; else STARTED=1; fi
 fi
 

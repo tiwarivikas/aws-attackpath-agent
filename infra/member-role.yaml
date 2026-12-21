@@ -136,6 +136,10 @@ Resources:
                   - rds-db:connect
                   - redshift:GetClusterCredentials
                   - sts:GetFederationToken
+                  - cognito-idp:ListUsers
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:ListUsersInGroup
+                  - cognito-idp:AdminListDevices
                   - s3:GetObject
                   - s3:GetObjectVersion
 

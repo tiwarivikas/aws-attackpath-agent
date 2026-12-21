@@ -6,6 +6,7 @@ tool, such text cannot make the agent change anything or send data out.
 AWS access is read-only twice over: the task role, and guard.is_allowed().
 """
 import json
+import re
 import time
 from collections import Counter
 from pathlib import Path
@@ -17,7 +18,7 @@ from strands import tool
 from agent import guard
 
 CFG = Config(retries={"max_attempts": 10, "mode": "adaptive"}, read_timeout=120)
-MAX_OUT = 15000
+MAX_OUT = 14000  # about 4k tokens per tool reply
 
 
 class State:
@@ -41,6 +42,9 @@ class State:
     learnings: list = []
     calls: int = 0
     persist = None  # set by main: saves sections, paths, summary, learnings to the checkpoint
+    account_id: str = ""
+    budget_note: str = ""  # set by the budget hook when most of the Bedrock budget is spent
+    own_principals: set = set()
 
 
 S = State()
@@ -54,15 +58,31 @@ def _persist():
             pass
 
 
-def _out(obj) -> str:
+# Prowler checks that matter for attack paths. Only these reach the AI row by row;
+# every other check is shown in the report by code and reaches the AI as counts only.
+ATTACK_PATH_CHECKS = re.compile(
+    r"imds|public|secret|admin|privilege|root|mfa|access_key|credential|ingress|egress|unrestricted|"
+    r"waf|authoriz|cloudtrail|guardduty|flow_log|snapshot|scp|accessanalyzer|securityhub|inline|"
+    r"full_access|assume|cross_account|passrole|ssm_|session_manager|user_data|launch_template|"
+    r"encryption_at_rest_disabled|kms_.*policy|policy_allows|wildcard|expos|inspector|backup|"
+    r"vault_lock|config_recorder|password_policy|organizations|shield|macie", re.I)
+
+
+def _out(obj, account_data: bool = False) -> str:
     S.calls += 1
-    text = obj if isinstance(obj, str) else json.dumps(obj, default=str)
+    if account_data:
+        obj = guard.untrusted(obj)
+    text = obj if isinstance(obj, str) else json.dumps(obj, default=str, separators=(",", ":"))
     text = guard.redact(text)
     if len(text) > MAX_OUT:
-        text = text[:MAX_OUT] + f"\n...[truncated {len(text) - MAX_OUT} chars; narrow the query]"
+        text = text[:MAX_OUT] + f"\n...[truncated {len(text) - MAX_OUT} chars; narrow the query or page]"
+    if account_data:
+        text = guard.UNTRUSTED_OPEN + text + guard.UNTRUSTED_CLOSE
     left = (S.deadline - time.time()) / 60
     if left < 15:
         text = f"[TIME NEARLY UP: {left:.0f} min left. Finish writing report sections now.]\n" + text
+    if S.budget_note:
+        text = S.budget_note + "\n" + text
     return text
 
 
@@ -74,40 +94,55 @@ def time_left() -> str:
 
 @tool
 def findings_summary() -> str:
-    """Counts of FAILED Prowler findings by severity, service and check."""
+    """Counts of FAILED Prowler findings. Attack-path checks are listed one by one; all other
+    checks are given as counts only (the report shows them in full in section 9)."""
     fails = [f for f in S.findings if f["status"] == "FAIL"]
-    by_check = Counter((f["severity"], f["check_id"], f["title"]) for f in fails)
+    rel = [f for f in fails if ATTACK_PATH_CHECKS.search(f["check_id"] or "")]
+    by_check = Counter((f["severity"], f["check_id"], f["title"]) for f in rel)
+    other = Counter(f["severity"] for f in fails if f not in rel)
     return _out({
         "failed_total": len(fails),
         "by_severity": Counter(f["severity"] for f in fails),
-        "by_service": Counter(f["service"] for f in fails).most_common(40),
-        "top_checks": [{"severity": s, "check_id": c, "title": t, "count": n}
-                       for (s, c, t), n in by_check.most_common(80)],
-    })
+        "attack_path_checks": [{"severity": s, "check_id": c, "title": t, "count": n}
+                               for (s, c, t), n in by_check.most_common(80)],
+        "other_checks_counts_only": {"findings": sum(other.values()), "by_severity": other,
+                                     "note": "listed in report section 9 by code; not needed for attack paths"},
+    }, account_data=True)
 
 
 @tool
 def query_findings(severity: str = "", service: str = "", check_id: str = "",
                    resource_contains: str = "", status: str = "FAIL",
-                   offset: int = 0, limit: int = 40) -> str:
-    """Filter Prowler findings. All filters are optional and case-insensitive.
+                   offset: int = 0, limit: int = 20) -> str:
+    """Prowler findings grouped by check, with the affected resources. Only attack-path
+    checks are returned unless you name a check_id. Filters are optional.
 
     Args:
         severity: critical, high, medium, low or informational.
         service: Prowler service name, for example iam, ec2, s3.
-        check_id: exact Prowler check id.
+        check_id: exact Prowler check id (any check).
         resource_contains: substring of the resource ARN or name.
         status: FAIL (default), PASS or MANUAL. Empty for all.
-        offset: start row for paging.
-        limit: rows to return, at most 100.
+        offset: first group to return.
+        limit: groups to return, at most 40.
     """
     rows = [f for f in S.findings
             if (not status or f["status"] == status.upper())
             and (not severity or f["severity"] == severity.lower())
             and (not service or (f["service"] or "").lower() == service.lower())
-            and (not check_id or f["check_id"] == check_id)
+            and (f["check_id"] == check_id if check_id else ATTACK_PATH_CHECKS.search(f["check_id"] or ""))
             and (not resource_contains or resource_contains.lower() in (f["resource"] or "").lower())]
-    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+    groups: dict = {}
+    for f in rows:
+        g = groups.setdefault(f["check_id"], {"check_id": f["check_id"], "severity": f["severity"],
+                                              "title": f["title"], "count": 0, "resources": []})
+        g["count"] += 1
+        if len(g["resources"]) < 15:
+            g["resources"].append({"r": f["resource"], "region": f["region"], "detail": (f["detail"] or "")[:160]})
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    out = sorted(groups.values(), key=lambda g: (order.get(g["severity"], 9), -g["count"]))
+    return _out({"findings": len(rows), "groups": len(out), "offset": offset,
+                 "rows": out[offset:offset + min(limit, 40)]}, account_data=True)
 
 
 @tool
@@ -127,12 +162,12 @@ def iam_simulation_results(group: str = "", principal_contains: str = "",
         limit: rows to return, at most 100.
     """
     rows = [r for r in S.iam_sim
-            if (include_expected or not r.get("expected"))
+            if (include_expected or not r.get("hidden"))
             and (not group or group in (r.get("allowed") or {}))
             and (not principal_contains or principal_contains.lower() in r["arn"].lower())
             and (r.get("allowed") or r.get("granted_but_blocked_by_scp_or_boundary") or r.get("error"))]
     rows.sort(key=lambda r: -sum(len(v) for v in (r.get("allowed") or {}).values()))
-    return _out({"total": len(rows), "rows": rows[offset:offset + min(limit, 100)]})
+    return _out(account_data=True, obj={"total": len(rows), "rows": rows[offset:offset + min(limit, 100)]})
 
 
 @tool
@@ -154,7 +189,7 @@ def security_findings(source: str = "", severity: str = "", type_contains: str =
         limit: rows to return, at most 100.
     """
     if not any([source, severity, type_contains, resource_contains, region]):
-        return _out({
+        return _out(account_data=True, obj={
             "total": len(S.native),
             "by_source_severity": Counter(f"{f['source']}:{f['severity']}" for f in S.native),
             "top_types": Counter(f"{f['source']}:{f.get('type')}" for f in S.native).most_common(60),
@@ -168,7 +203,7 @@ def security_findings(source: str = "", severity: str = "", type_contains: str =
             and (not region or f.get("region") == region)]
     rows.sort(key=lambda f: ("critical", "high", "medium", "low").index(f["severity"])
               if f["severity"] in ("critical", "high", "medium", "low") else 9)
-    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+    return _out(account_data=True, obj={"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
 
 
 @tool
@@ -188,7 +223,7 @@ def cloudtrail_traces(category: str = "", event: str = "", principal_contains: s
         limit: rows to return, at most 100.
     """
     if not any([category, event, principal_contains, region]):
-        return _out({"total": len(S.trail),
+        return _out(account_data=True, obj={"total": len(S.trail),
                      "by_category": Counter(e["category"] for e in S.trail),
                      "by_event": Counter(e["event"] for e in S.trail).most_common(40),
                      "lookup_gaps": [c for c in S.trail_coverage if c["status"] != "ok"]})
@@ -197,7 +232,7 @@ def cloudtrail_traces(category: str = "", event: str = "", principal_contains: s
             and (not event or e["event"] == event)
             and (not principal_contains or principal_contains.lower() in (e.get("principal") or "").lower())
             and (not region or e["region"] == region)]
-    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+    return _out(account_data=True, obj={"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
 
 
 @tool
@@ -225,7 +260,7 @@ def consolidated_resources(min_severity: str = "high", source: str = "", threat_
             and (not threat_only or r["threat"])
             and (not multi_source_only or len(r["sources"]) > 1)
             and (not resource_contains or resource_contains.lower() in (r["resource"] or r["resource_key"]).lower())]
-    return _out({"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
+    return _out(account_data=True, obj={"total": len(rows), "offset": offset, "rows": rows[offset:offset + min(limit, 100)]})
 
 
 @tool
@@ -246,16 +281,28 @@ def aws_read(service: str, operation: str, params: dict | None = None,
     ok, op = guard.is_allowed(service, operation)
     if not ok:
         return _out({"error": op})
+    params = dict(params or {})
+    err = guard.fence(params, S.account_id)
+    if err:
+        return _out({"error": err})
     client = S.session.client(service, region_name=region or S.home_region, config=CFG)
-    params = params or {}
+    if service.lower() in ("s3", "s3control") and S.account_id:
+        try:  # S3 checks the owner itself, so a bucket name of another account is refused
+            members = client.meta.service_model.operation_model(
+                client.meta.method_to_api_mapping.get(op, "")).input_shape.members
+            if "ExpectedBucketOwner" in members:
+                params.setdefault("ExpectedBucketOwner", S.account_id)
+            if "AccountId" in members:
+                params["AccountId"] = S.account_id
+        except Exception:  # noqa: BLE001
+            pass
     try:
         if paginate and client.can_paginate(op):
-            pages = client.get_paginator(op).paginate(**params).build_full_result()
-            pages.pop("ResponseMetadata", None)
-            return _out(pages)
-        resp = getattr(client, op)(**params)
+            resp = client.get_paginator(op).paginate(**params).build_full_result()
+        else:
+            resp = getattr(client, op)(**params)
         resp.pop("ResponseMetadata", None)
-        return _out(resp)
+        return _out(guard.scrub(resp), account_data=True)
     except Exception as e:  # noqa: BLE001
         return _out({"error": f"{type(e).__name__}: {str(e)[:500]}"})
 

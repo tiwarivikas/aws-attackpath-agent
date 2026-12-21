@@ -1,16 +1,16 @@
 version: 0.2
-# Runs in the customer's account. Builds the image from the uploaded source and
-# pushes it to the stack's private ECR repository. Nothing is pulled from a
-# third-party registry except the official Python base image on ECR Public.
+# Runs in the customer's account. Builds the image from the uploaded source and pushes it
+# to the stack's private ECR repository under the commit tag. Tags are immutable, so a
+# deployed tag always means the same code. The base image is pinned by digest (Dockerfile).
 phases:
   pre_build:
     commands:
+      - test -n "$IMAGE_TAG" || { echo "IMAGE_TAG not set"; exit 1; }
       - echo "${SOURCE_SHA:-unknown}" > SOURCE_SHA
       - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
   build:
     commands:
-      - docker build --pull -t "$REPO_URI:latest" -t "$REPO_URI:${SOURCE_SHA:-manual}" .
+      - docker build -t "$REPO_URI:$IMAGE_TAG" .
   post_build:
     commands:
-      - docker push "$REPO_URI:latest"
-      - docker push "$REPO_URI:${SOURCE_SHA:-manual}"
+      - docker push "$REPO_URI:$IMAGE_TAG"

@@ -36,6 +36,7 @@ PROMPT_CACHE = ENV("PROMPT_CACHE", "on").lower() != "off"
 EFFORT = ENV("THINKING_EFFORT", "high")  # for models with adaptive thinking
 MAX_TOKENS = int(ENV("MAX_TOKENS", "32000"))
 STACK = ENV("STACK_NAME", "attackpath-agent")
+MAX_BEDROCK_USD = float(ENV("MAX_BEDROCK_USD", "15"))
 WORK = Path(ENV("WORK_DIR", "/work"))
 MODE = ENV("MODE", "scan")
 TARGET = ENV("TARGET_ACCOUNT_ID", "")
@@ -59,6 +60,8 @@ class Run:
     thinking: dict | None = None
     attempt = 1
     resumed = False
+    own_roles: set = set()
+    budget = None
     agent = None
     _mark = time.time()
 
@@ -101,7 +104,47 @@ def thinking_options() -> tuple[dict | None, str]:
     return None, "off"
 
 
-def build_agent(system_prompt: str, extra: dict | None, session=None):
+class BedrockBudget:
+    """Stops the AI step when the scan's Bedrock spend reaches MAX_BEDROCK_USD.
+
+    The limit covers every attempt of one scan (resumes included). At 80% the agent is
+    told on every tool reply to finish; at 100% the next model call is cancelled, the
+    report is written with what exists, and the scan is not resumed again.
+    """
+    def __init__(self, limit: float, spent_before: float, cp=None):
+        self.limit, self.base, self.cp, self.hit, self.calls = limit, spent_before, cp, False, 0
+
+    def agent_cost(self, agent) -> float:
+        return cost.estimate(MODEL_ID, cost.usage_of(agent), REGION, 0, 0, 0)["bedrock_usd"]
+
+    def total(self, agent) -> float:
+        return self.base + self.agent_cost(agent)
+
+    def close_agent(self, agent) -> None:  # an agent instance is done; keep its spend
+        self.base += self.agent_cost(agent)
+
+    def register_hooks(self, registry, **_):
+        from strands.hooks import BeforeModelCallEvent
+        registry.add_callback(BeforeModelCallEvent, self.before_model)
+
+    def before_model(self, event) -> None:
+        if self.limit <= 0:
+            return
+        spent = self.total(event.agent)
+        self.calls += 1
+        if self.cp and self.calls % 5 == 0:
+            self.cp.meta["bedrock_usd"] = round(spent, 2)
+            self.cp.save_meta()
+        if spent >= self.limit:
+            self.hit = True
+            event.cancel = f"Bedrock budget reached: ${spent:.2f} of ${self.limit:.2f}"
+            log.warning("Bedrock budget reached ($%.2f of $%.2f); stopping the AI step", spent, self.limit)
+        elif spent >= 0.8 * self.limit:
+            tools.S.budget_note = (f"[BUDGET: ${spent:.2f} of ${self.limit:.2f} used. Stop investigating. "
+                                   "Finish the open report sections briefly and call set_summary now.]")
+
+
+def build_agent(system_prompt: str, extra: dict | None, session=None, hooks=None):
     from strands import Agent
     from strands.models import BedrockModel
     try:
@@ -124,6 +167,8 @@ def build_agent(system_prompt: str, extra: dict | None, session=None):
     )
     import warnings
     kw = {"session_manager": session} if session is not None else {}
+    if hooks:
+        kw["hooks"] = hooks
     with warnings.catch_warnings():  # conversation_manager is deprecated in 1.x, removed in 2.0 (pinned <2)
         warnings.simplefilter("ignore", DeprecationWarning)
         return Agent(model=model, system_prompt=system_prompt, tools=tools.ALL, callback_handler=None,
@@ -270,9 +315,9 @@ def _collect(sess, cp, role_arn: str) -> None:
         return out
 
     with ThreadPoolExecutor(4) as pool:
-        sim = pool.submit(step, "iam_simulation", lambda: inventory.iam_simulation(sess, STACK, R.facts["account_id"]))
+        sim = pool.submit(step, "iam_simulation", lambda: inventory.iam_simulation(sess, R.own_roles, R.facts["account_id"]))
         nat = pool.submit(step, "security_services", lambda: list(native_findings.collect(sess, regions)))
-        trl = pool.submit(step, "cloudtrail", lambda: list(trail_events.collect(sess, regions)))
+        trl = pool.submit(step, "cloudtrail", lambda: list(trail_events.collect(sess, regions, R.own_roles)))
         if cp and cp.has("prowler"):
             pr = None
             R.prowler_results = cp.load("prowler", [])
@@ -302,6 +347,10 @@ def _collect(sess, cp, role_arn: str) -> None:
             R.error = (R.error + f"; cloudtrail lookup: {e}").strip("; ")
 
 
+class BudgetReached(Exception):
+    pass
+
+
 def _run_agent(system_prompt: str, cp) -> object:
     """Run the AI analysis. The conversation is saved in S3 after every message, so a
     new attempt continues it. A failure inside this task is retried twice in place."""
@@ -312,11 +361,14 @@ def _run_agent(system_prompt: str, cp) -> object:
         session = S3SessionManager(session_id="analysis", bucket=BUCKET, prefix=cp.agent_prefix(),
                                    region_name=REGION)
     resumed = bool(cp and cp.has("agent_started"))
+    R.budget = BedrockBudget(MAX_BEDROCK_USD, float((cp.meta.get("bedrock_usd") if cp else 0) or 0), cp)
     last = None
     for attempt in range(3):
-        if time.time() > S.deadline - 10 * 60:
+        if time.time() > S.deadline - 10 * 60 or R.budget.hit:
             break
-        agent = build_agent(system_prompt, R.thinking, session)
+        if R.agent is not None and attempt > 0:
+            R.budget.close_agent(R.agent)
+        agent = build_agent(system_prompt, R.thinking, session, [R.budget])
         R.agent = agent
         if cp and not cp.has("agent_started"):
             cp.mark("agent_started")
@@ -329,7 +381,12 @@ def _run_agent(system_prompt: str, cp) -> object:
         else:
             msg = task_message()
         try:
-            return agent(msg)
+            result = agent(msg)
+            if R.budget.hit:
+                raise BudgetReached(f"Bedrock budget reached: ${R.budget.total(agent):.2f} of ${MAX_BEDROCK_USD:.2f}")
+            return result
+        except BudgetReached:
+            raise
         except Exception as e:  # noqa: BLE001
             last = e
             log.exception("AI analysis failed (try %d of 3)", attempt + 1)
@@ -363,6 +420,13 @@ def main() -> int:
     cp = None
     try:
         R.facts = inventory.account_facts(sess)
+        tools.S.account_id = R.facts["account_id"]
+        # This scanner's own roles, by exact ARN: the role it runs as, plus the stack's roles.
+        me = R.facts["identity_arn"]
+        if ":assumed-role/" in me:
+            acct_, name_ = me.split(":")[4], me.split(":assumed-role/")[1].split("/")[0]
+            R.own_roles.add(f"arn:aws:iam::{acct_}:role/{name_}")
+        R.own_roles |= {a.strip() for a in ENV("OWN_ROLE_ARNS", "").split(",") if a.strip()}
         acct = R.facts["account_id"]
         # Resume an unfinished run of this account, or start a new one.
         # In Organization mode Step Functions passes RUN_ID and retries a failed account with
@@ -445,6 +509,10 @@ def main() -> int:
             S.sections[2] = {"title": "Executive summary",
                              "html": "<pre>" + guard.redact(str(result))[:50000] + "</pre>"}
         R.status = "COMPLETED"
+    except BudgetReached as e:
+        log.warning("%s", e)
+        R.status = "PARTIAL"
+        R.error = (R.error + f"; {e}. The report has what was finished; raise MaxBedrockUSD to go further.").strip("; ")
     except Exception as e:  # noqa: BLE001
         log.exception("run failed")
         R.status = "PARTIAL" if tools.S.sections else "FAILED"
@@ -453,6 +521,10 @@ def main() -> int:
         try:
             if R.status == "COMPLETED":
                 cp.meta["completed"] = True
+            if R.budget is not None:
+                cp.meta["bedrock_usd"] = round(R.budget.total(R.agent) if R.agent else R.budget.base, 2)
+                if R.budget.hit:
+                    cp.meta["budget_reached"] = True  # never resumed: it would spend more
             cp.meta.setdefault("history", [{}])[-1].update(
                 {"ended": dt.datetime.now(dt.timezone.utc).isoformat(), "status": R.status, "error": R.error[:300]})
             cp.save_meta()
